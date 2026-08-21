@@ -39,8 +39,8 @@ const MAX_GLTF_DECODED_IMAGE_BYTES: u64 = 1024 * 1024 * 1024;
 ///
 /// The struct is deliberately non-exhaustive so additional source or parser
 /// budgets can be added without breaking callers. Resource-specific limits
-/// (external URI bytes, accessors, images, and template expansion) remain
-/// separate until their shared contract is migrated.
+/// (external URI bytes and template expansion) remain separate until their
+/// shared contract is migrated.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GltfDecodeLimits {
@@ -48,6 +48,14 @@ pub struct GltfDecodeLimits {
     pub max_source_bytes: u64,
     /// Maximum JSON document or GLB JSON chunk size.
     pub max_json_bytes: u64,
+    /// Maximum aggregate declared byte length across all glTF buffers.
+    pub max_declared_buffer_bytes: u64,
+    /// Maximum number of images in the parsed document.
+    pub max_images: u64,
+    /// Maximum aggregate element count across all accessors.
+    pub max_accessor_elements: u64,
+    /// Maximum aggregate decoded accessor byte size.
+    pub max_accessor_bytes: u64,
 }
 
 impl Default for GltfDecodeLimits {
@@ -55,6 +63,10 @@ impl Default for GltfDecodeLimits {
         Self {
             max_source_bytes: 1024 * 1024 * 1024,
             max_json_bytes: 64 * 1024 * 1024,
+            max_declared_buffer_bytes: 1024 * 1024 * 1024,
+            max_images: 256,
+            max_accessor_elements: 100_000_000,
+            max_accessor_bytes: 1024 * 1024 * 1024,
         }
     }
 }
@@ -307,7 +319,7 @@ pub fn load_from_slice(bytes: &[u8]) -> Result<GltfModel, gltf::Error> {
 /// Image dimensions and aggregate decoded image bytes are bounded before the
 /// decoded images are retained in the template.
 /// The default source and JSON limits match the renderer's current parser
-/// preflight. Resource-specific source/buffer budgets remain separate.
+/// preflight. External URI budgets remain separate.
 pub fn decode_cpu(path: &Path) -> Result<GltfAssetTemplate, gltf::Error> {
     decode_cpu_with_limits(path, &GltfDecodeLimits::default())
 }
@@ -320,6 +332,7 @@ pub fn decode_cpu_with_limits(
     let source = read_path_source_with_limits(path, limits)?;
     validate_slice_source_limits(&source, limits)?;
     let gltf = gltf::Gltf::from_slice(&source)?;
+    validate_document_decode_limits(&gltf.document, limits)?;
     let base = path.parent().unwrap_or_else(|| Path::new("./"));
     let gltf::Gltf { document, blob } = gltf;
     let buffers = gltf::import_buffers(&document, Some(base), blob)?;
@@ -334,7 +347,7 @@ pub fn decode_cpu_with_limits(
 /// The returned template is opaque until a future CPU-to-GPU instantiate API is
 /// added; malformed input is reported as [`gltf::Error`]. Image dimensions and
 /// aggregate decoded image bytes are bounded, and the default source/JSON
-/// limits match the renderer's current parser preflight.
+/// and document limits match the renderer's current parser preflight.
 pub fn decode_cpu_from_slice(bytes: &[u8]) -> Result<GltfAssetTemplate, gltf::Error> {
     decode_cpu_from_slice_with_limits(bytes, &GltfDecodeLimits::default())
 }
@@ -346,6 +359,7 @@ pub fn decode_cpu_from_slice_with_limits(
 ) -> Result<GltfAssetTemplate, gltf::Error> {
     validate_slice_source_limits(bytes, limits)?;
     let gltf = gltf::Gltf::from_slice(bytes)?;
+    validate_document_decode_limits(&gltf.document, limits)?;
     let gltf::Gltf { document, blob } = gltf;
     let buffers = gltf::import_buffers(&document, None, blob)?;
     catch_unwind(AssertUnwindSafe(|| {
@@ -410,6 +424,89 @@ fn validate_slice_source_limits(
         validate_json_byte_limit(source_bytes, limits)?;
     }
     Ok(())
+}
+
+fn validate_document_decode_limits(
+    document: &gltf::Document,
+    limits: &GltfDecodeLimits,
+) -> Result<(), gltf::Error> {
+    let mut declared_buffer_bytes = 0u64;
+    for buffer in document.buffers() {
+        let length = u64::try_from(buffer.length()).map_err(|_| {
+            invalid_document_limit_overflow(
+                "declared buffer bytes",
+                limits.max_declared_buffer_bytes,
+            )
+        })?;
+        declared_buffer_bytes = declared_buffer_bytes.checked_add(length).ok_or_else(|| {
+            invalid_document_limit_overflow(
+                "declared buffer bytes",
+                limits.max_declared_buffer_bytes,
+            )
+        })?;
+    }
+    if declared_buffer_bytes > limits.max_declared_buffer_bytes {
+        return Err(invalid_document_limit_error(
+            "declared buffer bytes",
+            declared_buffer_bytes,
+            limits.max_declared_buffer_bytes,
+        ));
+    }
+
+    let image_count = u64::try_from(document.images().count())
+        .map_err(|_| invalid_document_limit_overflow("image count", limits.max_images))?;
+    if image_count > limits.max_images {
+        return Err(invalid_document_limit_error(
+            "image count",
+            image_count,
+            limits.max_images,
+        ));
+    }
+
+    let mut accessor_elements = 0u64;
+    let mut accessor_bytes = 0u64;
+    for accessor in document.accessors() {
+        let elements = u64::try_from(accessor.count()).map_err(|_| {
+            invalid_document_limit_overflow("accessor elements", limits.max_accessor_elements)
+        })?;
+        let bytes_per_element = u64::try_from(accessor.size()).map_err(|_| {
+            invalid_document_limit_overflow("accessor bytes", limits.max_accessor_bytes)
+        })?;
+        let bytes = elements.checked_mul(bytes_per_element).ok_or_else(|| {
+            invalid_document_limit_overflow("accessor bytes", limits.max_accessor_bytes)
+        })?;
+        accessor_elements = accessor_elements.checked_add(elements).ok_or_else(|| {
+            invalid_document_limit_overflow("accessor elements", limits.max_accessor_elements)
+        })?;
+        accessor_bytes = accessor_bytes.checked_add(bytes).ok_or_else(|| {
+            invalid_document_limit_overflow("accessor bytes", limits.max_accessor_bytes)
+        })?;
+    }
+    if accessor_elements > limits.max_accessor_elements {
+        return Err(invalid_document_limit_error(
+            "accessor elements",
+            accessor_elements,
+            limits.max_accessor_elements,
+        ));
+    }
+    if accessor_bytes > limits.max_accessor_bytes {
+        return Err(invalid_document_limit_error(
+            "accessor bytes",
+            accessor_bytes,
+            limits.max_accessor_bytes,
+        ));
+    }
+    Ok(())
+}
+
+fn invalid_document_limit_error(field: &str, actual: u64, limit: u64) -> gltf::Error {
+    invalid_decode_source_error(format!("glTF {field} is {actual}; limit is {limit}"))
+}
+
+fn invalid_document_limit_overflow(field: &str, limit: u64) -> gltf::Error {
+    invalid_decode_source_error(format!(
+        "glTF {field} aggregate overflowed before a representable actual value; limit is {limit}"
+    ))
 }
 
 fn validate_source_byte_limit(
@@ -2154,12 +2251,84 @@ mod tests {
         ));
     }
 
+    fn assert_invalid_data_message(error: gltf::Error, expected: &[&str]) {
+        match error {
+            gltf::Error::Io(error) => {
+                assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+                let message = error.to_string();
+                for part in expected {
+                    assert!(message.contains(part), "{:?} missing {:?}", message, part);
+                }
+            }
+            other => panic!("expected InvalidData, got {:?}", other),
+        }
+    }
+
     #[test]
     fn gltf_decode_limits_default_matches_renderer_source_contract() {
         let limits = GltfDecodeLimits::default();
 
         assert_eq!(limits.max_source_bytes, 1024 * 1024 * 1024);
         assert_eq!(limits.max_json_bytes, 64 * 1024 * 1024);
+        assert_eq!(limits.max_declared_buffer_bytes, 1024 * 1024 * 1024);
+        assert_eq!(limits.max_images, 256);
+        assert_eq!(limits.max_accessor_elements, 100_000_000);
+        assert_eq!(limits.max_accessor_bytes, 1024 * 1024 * 1024);
+    }
+
+    #[test]
+    fn decode_cpu_limits_reject_declared_buffer_bytes_before_import() {
+        let json = br#"{
+            "asset": { "version": "2.0" },
+            "buffers": [{ "byteLength": 17 }]
+        }"#;
+        let source_bytes = json.len() as u64;
+        let mut limits = source_limits(source_bytes, source_bytes);
+        limits.max_declared_buffer_bytes = 16;
+
+        let error = decode_cpu_from_slice_with_limits(json, &limits)
+            .expect_err("declared buffer byte limit must reject before import");
+        assert_invalid_data_message(error, &["declared buffer bytes", "17", "16"]);
+    }
+
+    #[test]
+    fn decode_cpu_limits_reject_image_count_before_image_import() {
+        let images = (0..257)
+            .map(|_| r#"{"uri":"data:,"}"#)
+            .collect::<Vec<_>>()
+            .join(",");
+        let json = format!(r#"{{"asset":{{"version":"2.0"}},"images":[{images}]}}"#);
+        let source_bytes = json.len() as u64;
+        let mut limits = source_limits(source_bytes, source_bytes);
+        limits.max_images = 256;
+
+        let error = decode_cpu_from_slice_with_limits(json.as_bytes(), &limits)
+            .expect_err("image count limit must reject before image import");
+        assert_invalid_data_message(error, &["image count", "257", "256"]);
+    }
+
+    #[test]
+    fn decode_cpu_limits_reject_accessor_element_and_byte_totals_before_import() {
+        let json = br#"{
+            "asset": { "version": "2.0" },
+            "buffers": [{ "byteLength": 0 }],
+            "bufferViews": [{ "buffer": 0, "byteLength": 0 }],
+            "accessors": [{ "bufferView": 0, "count": 2, "componentType": 5126, "type": "VEC4" }]
+        }"#;
+        let source_bytes = json.len() as u64;
+
+        let mut element_limits = source_limits(source_bytes, source_bytes);
+        element_limits.max_accessor_elements = 1;
+        let element_error = decode_cpu_from_slice_with_limits(json, &element_limits)
+            .expect_err("accessor element limit must reject before import");
+        assert_invalid_data_message(element_error, &["accessor elements", "2", "1"]);
+
+        let mut byte_limits = source_limits(source_bytes, source_bytes);
+        byte_limits.max_accessor_elements = 2;
+        byte_limits.max_accessor_bytes = 31;
+        let byte_error = decode_cpu_from_slice_with_limits(json, &byte_limits)
+            .expect_err("accessor byte limit must reject before import");
+        assert_invalid_data_message(byte_error, &["accessor bytes", "32", "31"]);
     }
 
     #[test]
