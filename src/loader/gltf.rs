@@ -38,9 +38,8 @@ const MAX_GLTF_DECODED_IMAGE_BYTES: u64 = 1024 * 1024 * 1024;
 /// Limits applied before parsing a CPU glTF decode source.
 ///
 /// The struct is deliberately non-exhaustive so additional source or parser
-/// budgets can be added without breaking callers. Resource-specific limits
-/// (external URI bytes and template expansion) remain separate until their
-/// shared contract is migrated.
+/// budgets can be added without breaking callers. Template expansion limits
+/// remain separate until their shared contract is migrated.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GltfDecodeLimits {
@@ -56,6 +55,8 @@ pub struct GltfDecodeLimits {
     pub max_accessor_elements: u64,
     /// Maximum aggregate decoded accessor byte size.
     pub max_accessor_bytes: u64,
+    /// Maximum aggregate bytes read from external buffer and image URIs.
+    pub max_external_resource_bytes: u64,
 }
 
 impl Default for GltfDecodeLimits {
@@ -67,6 +68,7 @@ impl Default for GltfDecodeLimits {
             max_images: 256,
             max_accessor_elements: 100_000_000,
             max_accessor_bytes: 1024 * 1024 * 1024,
+            max_external_resource_bytes: 1024 * 1024 * 1024,
         }
     }
 }
@@ -140,6 +142,54 @@ fn decoded_image_budget_error() -> gltf::Error {
     gltf::Error::Io(IoError::new(
         ErrorKind::InvalidData,
         "glTF decoded image budget exceeded",
+    ))
+}
+
+#[derive(Clone, Copy, Debug)]
+struct EncodedResourceBudget {
+    total_bytes: u64,
+    max_total_bytes: u64,
+}
+
+impl EncodedResourceBudget {
+    fn new(max_total_bytes: u64) -> Self {
+        Self {
+            total_bytes: 0,
+            max_total_bytes,
+        }
+    }
+
+    fn remaining(&self) -> u64 {
+        self.max_total_bytes.saturating_sub(self.total_bytes)
+    }
+
+    fn ensure_bound(&self, bytes: u64) -> Result<(), gltf::Error> {
+        let next = self
+            .total_bytes
+            .checked_add(bytes)
+            .ok_or_else(|| encoded_resource_budget_error(u64::MAX, self.max_total_bytes))?;
+        if next > self.max_total_bytes {
+            return Err(encoded_resource_budget_error(next, self.max_total_bytes));
+        }
+        Ok(())
+    }
+
+    fn reserve(&mut self, bytes: usize) -> Result<(), gltf::Error> {
+        let bytes = u64::try_from(bytes)
+            .map_err(|_| encoded_resource_budget_error(u64::MAX, self.max_total_bytes))?;
+        self.ensure_bound(bytes)?;
+        self.total_bytes = self
+            .total_bytes
+            .checked_add(bytes)
+            .ok_or_else(|| encoded_resource_budget_error(u64::MAX, self.max_total_bytes))?;
+        Ok(())
+    }
+}
+
+fn encoded_resource_budget_error(actual: u64, limit: u64) -> gltf::Error {
+    gltf::Error::Io(IoError::new(
+        ErrorKind::InvalidData,
+        format!("glTF external encoded resource bytes total is {actual}; limit is {limit}"),
     ))
 }
 
@@ -319,7 +369,8 @@ pub fn load_from_slice(bytes: &[u8]) -> Result<GltfModel, gltf::Error> {
 /// Image dimensions and aggregate decoded image bytes are bounded before the
 /// decoded images are retained in the template.
 /// The default source and JSON limits match the renderer's current parser
-/// preflight. External URI budgets remain separate.
+/// preflight. External buffer and image URI reads share the configured
+/// `max_external_resource_bytes` budget.
 pub fn decode_cpu(path: &Path) -> Result<GltfAssetTemplate, gltf::Error> {
     decode_cpu_with_limits(path, &GltfDecodeLimits::default())
 }
@@ -335,9 +386,15 @@ pub fn decode_cpu_with_limits(
     validate_document_decode_limits(&gltf.document, limits)?;
     let base = path.parent().unwrap_or_else(|| Path::new("./"));
     let gltf::Gltf { document, blob } = gltf;
-    let buffers = gltf::import_buffers(&document, Some(base), blob)?;
+    let mut resource_budget = EncodedResourceBudget::new(limits.max_external_resource_bytes);
+    let buffers = import_buffers_with_budget(&document, Some(base), blob, &mut resource_budget)?;
     catch_unwind(AssertUnwindSafe(|| {
-        let images = import_images_with_budget(&document, Some(base), &buffers)?;
+        let images = import_images_with_encoded_budget(
+            &document,
+            Some(base),
+            &buffers,
+            &mut resource_budget,
+        )?;
         decode_cpu_internal(document, buffers, images)
     }))
     .map_err(|_| loader_panic_error())?
@@ -348,6 +405,8 @@ pub fn decode_cpu_with_limits(
 /// added; malformed input is reported as [`gltf::Error`]. Image dimensions and
 /// aggregate decoded image bytes are bounded, and the default source/JSON
 /// and document limits match the renderer's current parser preflight.
+/// External buffer and image URI reads share the configured
+/// `max_external_resource_bytes` budget.
 pub fn decode_cpu_from_slice(bytes: &[u8]) -> Result<GltfAssetTemplate, gltf::Error> {
     decode_cpu_from_slice_with_limits(bytes, &GltfDecodeLimits::default())
 }
@@ -361,9 +420,11 @@ pub fn decode_cpu_from_slice_with_limits(
     let gltf = gltf::Gltf::from_slice(bytes)?;
     validate_document_decode_limits(&gltf.document, limits)?;
     let gltf::Gltf { document, blob } = gltf;
-    let buffers = gltf::import_buffers(&document, None, blob)?;
+    let mut resource_budget = EncodedResourceBudget::new(limits.max_external_resource_bytes);
+    let buffers = import_buffers_with_budget(&document, None, blob, &mut resource_budget)?;
     catch_unwind(AssertUnwindSafe(|| {
-        let images = import_images_with_budget(&document, None, &buffers)?;
+        let images =
+            import_images_with_encoded_budget(&document, None, &buffers, &mut resource_budget)?;
         decode_cpu_internal(document, buffers, images)
     }))
     .map_err(|_| loader_panic_error())?
@@ -586,6 +647,164 @@ fn validate_glb_json_chunk_limits(
     Ok(())
 }
 
+fn import_buffers_with_budget(
+    document: &gltf::Document,
+    base: Option<&Path>,
+    mut blob: Option<Vec<u8>>,
+    resource_budget: &mut EncodedResourceBudget,
+) -> Result<Vec<gltf::buffer::Data>, gltf::Error> {
+    let mut buffers = Vec::new();
+    for buffer in document.buffers() {
+        let mut data = match buffer.source() {
+            gltf::buffer::Source::Uri(uri) => read_external_uri(uri, base, resource_budget)?,
+            gltf::buffer::Source::Bin => blob.take().ok_or(gltf::Error::MissingBlob)?,
+        };
+        while data.len() % 4 != 0 {
+            data.push(0);
+        }
+        if data.len() < buffer.length() {
+            return Err(gltf::Error::BufferLength {
+                buffer: buffer.index(),
+                expected: buffer.length(),
+                actual: data.len(),
+            });
+        }
+        buffers.push(gltf::buffer::Data(data));
+    }
+    Ok(buffers)
+}
+
+fn read_external_uri(
+    uri: &str,
+    base: Option<&Path>,
+    resource_budget: &mut EncodedResourceBudget,
+) -> Result<Vec<u8>, gltf::Error> {
+    if let Some(rest) = uri.strip_prefix("data:") {
+        let mut parts = rest.split(";base64,");
+        let payload = match (parts.next(), parts.next()) {
+            (_, Some(payload)) => payload,
+            (Some(payload), None) => payload,
+            _ => return Err(gltf::Error::UnsupportedScheme),
+        };
+        return read_data_uri(payload, resource_budget);
+    }
+
+    if let Some(path) = uri.strip_prefix("file://") {
+        if base.is_none() {
+            return Err(gltf::Error::ExternalReferenceInSliceImport);
+        }
+        return read_bounded_file(Path::new(path), resource_budget);
+    }
+    if let Some(path) = uri.strip_prefix("file:") {
+        if base.is_none() {
+            return Err(gltf::Error::ExternalReferenceInSliceImport);
+        }
+        return read_bounded_file(Path::new(path), resource_budget);
+    }
+    if uri.contains(':') {
+        return Err(gltf::Error::UnsupportedScheme);
+    }
+
+    let path = urlencoding::decode(uri).map_err(|error| {
+        invalid_decode_source_error(format!("glTF URI decoding failed: {error}"))
+    })?;
+    let base = base.ok_or(gltf::Error::ExternalReferenceInSliceImport)?;
+    read_bounded_file(&base.join(path.as_ref()), resource_budget)
+}
+
+fn read_bounded_file(
+    path: &Path,
+    resource_budget: &mut EncodedResourceBudget,
+) -> Result<Vec<u8>, gltf::Error> {
+    let file = File::open(path).map_err(gltf::Error::Io)?;
+    let read_limit = resource_budget.remaining().saturating_add(1);
+    let mut data = Vec::new();
+    file.take(read_limit)
+        .read_to_end(&mut data)
+        .map_err(gltf::Error::Io)?;
+    resource_budget.reserve(data.len())?;
+    Ok(data)
+}
+
+fn read_data_uri(
+    payload: &str,
+    resource_budget: &mut EncodedResourceBudget,
+) -> Result<Vec<u8>, gltf::Error> {
+    let estimated_decoded_bytes = base64_decoded_length_bound(payload)?;
+    resource_budget.ensure_bound(estimated_decoded_bytes)?;
+    let decoded = base64::decode(payload).map_err(gltf::Error::Base64)?;
+    resource_budget.reserve(decoded.len())?;
+    Ok(decoded)
+}
+
+fn base64_decoded_length_bound(payload: &str) -> Result<u64, gltf::Error> {
+    let bytes = payload.as_bytes();
+    let payload_bytes = u64::try_from(bytes.len())
+        .map_err(|_| invalid_decode_source_error("glTF data URI length does not fit u64"))?;
+    let remainder = bytes.len() % 4;
+    if remainder == 1 {
+        return Err(gltf::Error::Base64(base64::DecodeError::InvalidLength));
+    }
+
+    let mut padding = 0usize;
+    for (index, byte) in bytes.iter().enumerate().rev() {
+        if *byte != b'=' {
+            break;
+        }
+        padding += 1;
+        if padding > 2 {
+            return Err(gltf::Error::Base64(base64::DecodeError::InvalidByte(
+                index, *byte,
+            )));
+        }
+    }
+    if padding > 0 && remainder != 0 {
+        return Err(gltf::Error::Base64(base64::DecodeError::InvalidByte(
+            bytes.len() - padding,
+            b'=',
+        )));
+    }
+
+    let content_len = bytes.len().saturating_sub(padding);
+    for (index, byte) in bytes[..content_len].iter().copied().enumerate() {
+        if !byte.is_ascii_alphanumeric() && byte != b'+' && byte != b'/' {
+            return Err(gltf::Error::Base64(base64::DecodeError::InvalidByte(
+                index, byte,
+            )));
+        }
+    }
+    if bytes[..content_len].contains(&b'=') {
+        let index = bytes[..content_len]
+            .iter()
+            .position(|byte| *byte == b'=')
+            .unwrap();
+        return Err(gltf::Error::Base64(base64::DecodeError::InvalidByte(
+            index, b'=',
+        )));
+    }
+
+    let groups = payload_bytes / 4;
+    let full_group_bytes = groups
+        .checked_mul(3)
+        .ok_or_else(|| invalid_decode_source_error("glTF data URI decoded length overflowed"))?;
+    if padding > 0 {
+        return full_group_bytes
+            .checked_sub(u64::try_from(padding).unwrap())
+            .ok_or_else(|| {
+                invalid_decode_source_error("glTF data URI decoded length underflowed")
+            });
+    }
+    let tail_bytes = match remainder {
+        0 => 0,
+        2 => 1,
+        3 => 2,
+        _ => unreachable!(),
+    };
+    full_group_bytes
+        .checked_add(tail_bytes)
+        .ok_or_else(|| invalid_decode_source_error("glTF data URI decoded length overflowed"))
+}
+
 fn import_images_with_budget(
     document: &gltf::Document,
     base: Option<&Path>,
@@ -594,8 +813,28 @@ fn import_images_with_budget(
     let mut budget = DecodedImageBudget::default();
     document
         .images()
-        .map(|image| decode_image_source(image.source(), base, buffers, &mut budget))
+        .map(|image| decode_image_source(image.source(), base, buffers, &mut budget, None))
         .collect()
+}
+
+fn import_images_with_encoded_budget(
+    document: &gltf::Document,
+    base: Option<&Path>,
+    buffers: &[gltf::buffer::Data],
+    resource_budget: &mut EncodedResourceBudget,
+) -> Result<Vec<DynamicImage>, gltf::Error> {
+    let mut budget = DecodedImageBudget::default();
+    let mut images = Vec::new();
+    for image in document.images() {
+        images.push(decode_image_source(
+            image.source(),
+            base,
+            buffers,
+            &mut budget,
+            Some(resource_budget),
+        )?);
+    }
+    Ok(images)
 }
 
 fn decode_image_source(
@@ -603,6 +842,7 @@ fn decode_image_source(
     base: Option<&Path>,
     buffers: &[gltf::buffer::Data],
     budget: &mut DecodedImageBudget,
+    resource_budget: Option<&mut EncodedResourceBudget>,
 ) -> Result<DynamicImage, gltf::Error> {
     let (encoded, uri, mime_type) = match source {
         gltf::image::Source::View { view, mime_type } => {
@@ -628,8 +868,11 @@ fn decode_image_source(
             (encoded.to_vec(), None, Some(mime_type))
         }
         gltf::image::Source::Uri { uri, mime_type } => {
-            let encoded = gltf::buffer::Data::from_source(gltf::buffer::Source::Uri(uri), base)?;
-            (encoded.0, Some(uri), mime_type)
+            let encoded = match resource_budget {
+                Some(resource_budget) => read_external_uri(uri, base, resource_budget)?,
+                None => gltf::buffer::Data::from_source(gltf::buffer::Source::Uri(uri), base)?.0,
+            };
+            (encoded, Some(uri), mime_type)
         }
     };
     let format = image_format(uri, mime_type)?;
@@ -2185,12 +2428,13 @@ mod tests {
         decode_cpu_from_slice, decode_cpu_from_slice_with_limits, decode_cpu_with_limits,
         decode_image_bytes, extract_static_template, finite_material_product_or, gltf_alpha_mode,
         gltf_alpha_mode_or_default, image_format, import_images_with_budget, joint_edges,
-        load_from_slice, material_extension_factors, triangle_faces_from_indices,
+        load_from_slice, material_extension_factors, read_data_uri, triangle_faces_from_indices,
         validate_animation_output_cardinality, validate_animation_quat, validate_animation_times,
         validate_animation_vec3, validate_cpu_template, validate_material_texture_sources,
         validate_parent_graph, CpuAnimationOutput, CpuImage, CpuMaterial, CpuMesh, CpuMorphTargets,
-        CpuNode, CpuPrimitive, CpuSkin, DecodedImageBudget, GltfAssetTemplate, GltfDecodeLimits,
-        Interpolation, MaterialExtensionFactors, MAX_GLTF_IMAGE_DIMENSION,
+        CpuNode, CpuPrimitive, CpuSkin, DecodedImageBudget, EncodedResourceBudget,
+        GltfAssetTemplate, GltfDecodeLimits, Interpolation, MaterialExtensionFactors,
+        MAX_GLTF_IMAGE_DIMENSION,
     };
     use crate::scene::AlphaMode;
     use crate::scene::SceneNode3d;
@@ -2274,6 +2518,7 @@ mod tests {
         assert_eq!(limits.max_images, 256);
         assert_eq!(limits.max_accessor_elements, 100_000_000);
         assert_eq!(limits.max_accessor_bytes, 1024 * 1024 * 1024);
+        assert_eq!(limits.max_external_resource_bytes, 1024 * 1024 * 1024);
     }
 
     #[test]
@@ -2289,6 +2534,136 @@ mod tests {
         let error = decode_cpu_from_slice_with_limits(json, &limits)
             .expect_err("declared buffer byte limit must reject before import");
         assert_invalid_data_message(error, &["declared buffer bytes", "17", "16"]);
+    }
+
+    #[test]
+    fn decode_cpu_limits_reject_external_data_uri_aggregate_before_decode() {
+        let image = tiny_png();
+        let payload = base64::encode(&image);
+        let json = format!(
+            r#"{{
+                "asset": {{ "version": "2.0" }},
+                "buffers": [{{ "uri": "data:application/octet-stream;base64,{payload}", "byteLength": {} }}],
+                "images": [{{ "uri": "data:image/png;base64,{payload}" }}]
+            }}"#,
+            image.len()
+        );
+        let source_bytes = json.len() as u64;
+        let mut limits = source_limits(source_bytes, source_bytes);
+        limits.max_external_resource_bytes = image.len() as u64 + 1;
+
+        let error = decode_cpu_from_slice_with_limits(json.as_bytes(), &limits)
+            .expect_err("aggregate data URI budget must reject before image decode");
+        assert_invalid_data_message(error, &["external encoded resource", "limit"]);
+    }
+
+    #[test]
+    fn decode_cpu_data_uri_budget_accepts_exact_decoded_boundary() {
+        let data = tiny_png();
+        let payload = base64::encode(&data);
+        let json = format!(
+            r#"{{
+                "asset": {{ "version": "2.0" }},
+                "buffers": [{{ "uri": "data:application/octet-stream;base64,{payload}", "byteLength": {} }}]
+            }}"#,
+            data.len()
+        );
+        let source_bytes = json.len() as u64;
+        let mut exact_limits = source_limits(source_bytes, source_bytes);
+        exact_limits.max_external_resource_bytes = data.len() as u64;
+        decode_cpu_from_slice_with_limits(json.as_bytes(), &exact_limits)
+            .expect("exact decoded data URI budget must pass");
+
+        let mut short_limits = exact_limits;
+        short_limits.max_external_resource_bytes -= 1;
+        let error = decode_cpu_from_slice_with_limits(json.as_bytes(), &short_limits)
+            .expect_err("one byte below decoded data URI budget must reject");
+        assert_invalid_data_message(error, &["external encoded resource", "limit"]);
+    }
+
+    #[test]
+    fn data_uri_invalid_base64_shape_keeps_base64_error_contract() {
+        let error = read_data_uri("A=", &mut EncodedResourceBudget::new(0))
+            .expect_err("invalid base64 padding must fail as a base64 error");
+        assert!(matches!(error, gltf::Error::Base64(_)));
+    }
+
+    #[test]
+    fn decode_cpu_limits_reject_relative_buffer_and_image_aggregate() {
+        let root = temp_image_path().with_extension("resources");
+        fs::create_dir_all(&root).expect("create resource directory");
+        let buffer = [1_u8, 2, 3];
+        let image = tiny_png();
+        fs::write(root.join("buffer.bin"), buffer).expect("write external buffer");
+        fs::write(root.join("image.png"), &image).expect("write external image");
+        let json = format!(
+            r#"{{
+                "asset": {{ "version": "2.0" }},
+                "buffers": [{{ "uri": "buffer.bin", "byteLength": {} }}],
+                "images": [{{ "uri": "image.png" }}]
+            }}"#,
+            buffer.len()
+        );
+        let path = root.join("fixture.gltf");
+        fs::write(&path, json.as_bytes()).expect("write external URI fixture");
+        let mut limits = source_limits(json.len() as u64, json.len() as u64);
+        limits.max_external_resource_bytes = (buffer.len() + image.len() - 1) as u64;
+
+        let error = decode_cpu_with_limits(&path, &limits)
+            .expect_err("relative buffer and image aggregate must reject");
+        assert_invalid_data_message(error, &["external encoded resource", "limit"]);
+
+        fs::remove_dir_all(root).expect("remove resource directory");
+    }
+
+    #[test]
+    fn decode_cpu_slice_limits_reject_external_filesystem_reference() {
+        let json = br#"{
+            "asset": { "version": "2.0" },
+            "buffers": [{ "uri": "buffer.bin", "byteLength": 1 }]
+        }"#;
+        let source_bytes = json.len() as u64;
+        let limits = source_limits(source_bytes, source_bytes);
+
+        let error = decode_cpu_from_slice_with_limits(json, &limits)
+            .expect_err("slice decode must reject external filesystem references");
+        assert!(matches!(error, gltf::Error::ExternalReferenceInSliceImport));
+    }
+
+    #[test]
+    fn decode_cpu_path_preserves_relative_file_and_data_uri_sources() {
+        let root = temp_image_path().with_extension("parity");
+        fs::create_dir_all(&root).expect("create resource directory");
+        let buffer = [1_u8, 2, 3];
+        let image = tiny_png();
+        fs::write(root.join("buffer.bin"), buffer).expect("write external buffer");
+        fs::write(root.join("relative.png"), &image).expect("write relative image");
+        let file_uri = format!(
+            "file://{}",
+            root.join("file.png").to_string_lossy().replace('\\', "/")
+        );
+        fs::write(root.join("file.png"), &image).expect("write file URI image");
+        let payload = base64::encode(&image);
+        let json = format!(
+            r#"{{
+                "asset": {{ "version": "2.0" }},
+                "buffers": [{{ "uri": "buffer.bin", "byteLength": {} }}],
+                "images": [
+                    {{ "uri": "relative.png" }},
+                    {{ "uri": "{}" }},
+                    {{ "uri": "data:image/png;base64,{payload}" }}
+                ]
+            }}"#,
+            buffer.len(),
+            file_uri
+        );
+        let path = root.join("fixture.gltf");
+        fs::write(&path, json.as_bytes()).expect("write URI parity fixture");
+        let limits = source_limits(json.len() as u64, json.len() as u64);
+
+        decode_cpu_with_limits(&path, &limits).expect("relative/file/data URI sources decode");
+
+        fs::remove_dir_all(root).expect("remove resource directory");
     }
 
     #[test]
