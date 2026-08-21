@@ -165,6 +165,10 @@ struct CpuMaterial {
     roughness: f32,
     emissive: [f32; 3],
     extensions: MaterialExtensionFactors,
+    /// Runtime alpha mode, including the normalized MASK cutoff when applicable.
+    alpha_mode: AlphaMode,
+    /// The effective MASK cutoff; other alpha modes ignore this glTF property.
+    alpha_cutoff: Option<f32>,
     base_color_image: Option<usize>,
     metallic_roughness_image: Option<usize>,
     normal_image: Option<usize>,
@@ -785,6 +789,11 @@ fn decode_cpu_internal(
         .map(|material| {
             let pbr = material.pbr_metallic_roughness();
             let factors = material_factors(&material);
+            let alpha_mode = gltf_alpha_mode_or_default(Some(&material));
+            let alpha_cutoff = match alpha_mode {
+                AlphaMode::Mask(cutoff) => Some(cutoff),
+                AlphaMode::Opaque | AlphaMode::Blend | AlphaMode::Premultiplied => None,
+            };
             let base_color_texture = pbr
                 .base_color_texture()
                 .map(|info| info.texture().source().index());
@@ -806,6 +815,8 @@ fn decode_cpu_internal(
                 roughness: factors.roughness,
                 emissive: factors.emissive,
                 extensions: factors.extensions,
+                alpha_mode,
+                alpha_cutoff,
                 base_color_image: base_color_texture,
                 metallic_roughness_image: metallic_roughness_texture,
                 normal_image: normal_texture,
@@ -1277,6 +1288,20 @@ fn validate_cpu_template(template: &GltfAssetTemplate) -> Result<(), gltf::Error
     for material in &template.materials {
         if !material_values_are_finite(material) {
             return Err(invalid_cpu_template("glTF material factors must be finite"));
+        }
+        if let AlphaMode::Mask(cutoff) = material.alpha_mode {
+            if !cutoff.is_finite()
+                || material.alpha_cutoff != Some(cutoff)
+                || material.alpha_cutoff.is_none_or(|value| !value.is_finite())
+            {
+                return Err(invalid_cpu_template(
+                    "glTF material alpha cutoff must be finite and consistent",
+                ));
+            }
+        } else if material.alpha_cutoff.is_some() {
+            return Err(invalid_cpu_template(
+                "glTF material alpha cutoff is only valid for MASK mode",
+            ));
         }
         let image_indices = [
             material.base_color_image,
@@ -1943,6 +1968,48 @@ mod tests {
         decode_cpu_from_slice(bytes).expect("template should validate")
     }
 
+    fn decode_single_material(alpha_fields: &str) -> CpuMaterial {
+        let json = format!(
+            r#"{{
+                "asset": {{ "version": "2.0" }},
+                "materials": [{{ {alpha_fields} }}]
+            }}"#
+        );
+        let template = decode_cpu_from_slice(&json_glb(&json)).expect("material should decode");
+        template
+            .materials
+            .into_iter()
+            .next()
+            .expect("fixture should contain one material")
+    }
+
+    #[test]
+    fn cpu_material_alpha_opaque_maps_to_opaque() {
+        let material = decode_single_material(r#""alphaMode": "OPAQUE""#);
+
+        assert_eq!(material.alpha_mode, AlphaMode::Opaque);
+        assert_eq!(material.alpha_cutoff, None);
+    }
+
+    #[test]
+    fn cpu_material_alpha_mask_preserves_cutoff_and_default() {
+        let explicit = decode_single_material(r#""alphaMode": "MASK", "alphaCutoff": 0.25"#);
+        assert_eq!(explicit.alpha_mode, AlphaMode::Mask(0.25));
+        assert_eq!(explicit.alpha_cutoff, Some(0.25));
+
+        let default = decode_single_material(r#""alphaMode": "MASK""#);
+        assert_eq!(default.alpha_mode, AlphaMode::Mask(0.5));
+        assert_eq!(default.alpha_cutoff, Some(0.5));
+    }
+
+    #[test]
+    fn cpu_material_alpha_blend_maps_to_blend() {
+        let material = decode_single_material(r#""alphaMode": "BLEND""#);
+
+        assert_eq!(material.alpha_mode, AlphaMode::Blend);
+        assert_eq!(material.alpha_cutoff, None);
+    }
+
     fn first_mesh_info(node: &SceneNode3d) -> Option<(usize, (u32, u32))> {
         let data = node.data();
         if let Some(object) = data.object() {
@@ -2208,6 +2275,8 @@ mod tests {
         assert_eq!(material.metallic, 0.0);
         assert_eq!(material.roughness, 1.0);
         assert_eq!(material.emissive, [0.0, 0.0, 0.0]);
+        assert_eq!(material.alpha_mode, AlphaMode::Opaque);
+        assert_eq!(material.alpha_cutoff, None);
         assert_eq!(
             material.extensions,
             MaterialExtensionFactors {
