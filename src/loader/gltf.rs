@@ -1900,6 +1900,8 @@ mod tests {
         MAX_GLTF_IMAGE_DIMENSION,
     };
     use crate::scene::AlphaMode;
+    use crate::scene::SceneNode3d;
+    use crate::window::{CanvasSetup, Window};
     use glamx::{Quat, Vec3};
     use image::{DynamicImage, GenericImageView, ImageFormat};
     use std::collections::HashSet;
@@ -1939,6 +1941,48 @@ mod tests {
 
     fn fixture_template(bytes: &[u8]) -> GltfAssetTemplate {
         decode_cpu_from_slice(bytes).expect("template should validate")
+    }
+
+    fn first_mesh_info(node: &SceneNode3d) -> Option<(usize, (u32, u32))> {
+        let data = node.data();
+        if let Some(object) = data.object() {
+            return Some((
+                object.mesh().borrow().num_pts(),
+                object.data().texture().size,
+            ));
+        }
+        data.children().iter().find_map(first_mesh_info)
+    }
+
+    #[test]
+    fn headless_box_textured_runtime_load_releases_resources() {
+        pollster::block_on(async {
+            let window = Window::new_headless_with_setup(64, 64, CanvasSetup::default()).await;
+            {
+                let model = load_from_slice(include_bytes!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/examples/media/gltf/BoxTextured.glb"
+                )))
+                .expect("BoxTextured should load through the runtime loader");
+
+                let scene = model.root.clone();
+
+                let (num_points, (width, height)) = first_mesh_info(&model.root)
+                    .expect("BoxTextured should produce a mesh object node");
+                assert!(num_points > 0);
+                assert!(
+                    width > 1 && height > 1,
+                    "runtime texture must not be the 1x1 placeholder: {width}x{height}",
+                    width = width,
+                    height = height
+                );
+
+                drop(model);
+                drop(scene);
+            }
+
+            drop(window);
+        });
     }
 
     #[test]
