@@ -37,9 +37,8 @@ const MAX_GLTF_DECODED_IMAGE_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// Limits applied before parsing a CPU glTF decode source.
 ///
-/// The struct is deliberately non-exhaustive so additional source or parser
-/// budgets can be added without breaking callers. Template expansion limits
-/// remain separate until their shared contract is migrated.
+/// The struct is deliberately non-exhaustive so additional source, document,
+/// or CPU-template budgets can be added without breaking callers.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GltfDecodeLimits {
@@ -57,6 +56,27 @@ pub struct GltfDecodeLimits {
     pub max_accessor_bytes: u64,
     /// Maximum aggregate bytes read from external buffer and image URIs.
     pub max_external_resource_bytes: u64,
+    /// Maximum number of nodes materialized in the CPU template.
+    pub max_nodes: u64,
+    /// Maximum number of skins materialized in the CPU template.
+    pub max_skins: u64,
+    /// Maximum aggregate skin joint references materialized in the CPU template.
+    /// This counts each `CpuSkin` definition's joints, rather than deduplicating
+    /// the runtime skeleton nodes.
+    pub max_skin_joint_references: u64,
+    /// Maximum number of meshes materialized in the CPU template.
+    pub max_meshes: u64,
+    /// Maximum aggregate mesh primitives materialized in the CPU template.
+    pub max_primitives: u64,
+    /// Maximum number of materials materialized in the CPU template.
+    pub max_materials: u64,
+    /// Maximum number of animation clips materialized in the CPU template.
+    pub max_animations: u64,
+    /// Maximum aggregate animation channels materialized in the CPU template.
+    pub max_animation_channels: u64,
+    /// Maximum aggregate animation input values and, independently, output
+    /// values materialized in the CPU template.
+    pub max_animation_key_values: u64,
 }
 
 impl Default for GltfDecodeLimits {
@@ -69,6 +89,15 @@ impl Default for GltfDecodeLimits {
             max_accessor_elements: 100_000_000,
             max_accessor_bytes: 1024 * 1024 * 1024,
             max_external_resource_bytes: 1024 * 1024 * 1024,
+            max_nodes: 262_144,
+            max_skins: 65_536,
+            max_skin_joint_references: 262_144,
+            max_meshes: 262_144,
+            max_primitives: 262_144,
+            max_materials: 262_144,
+            max_animations: 64,
+            max_animation_channels: 65_536,
+            max_animation_key_values: 1_000_000,
         }
     }
 }
@@ -557,7 +586,237 @@ fn validate_document_decode_limits(
             limits.max_accessor_bytes,
         ));
     }
+    validate_document_collection_limits(document, limits)
+}
+
+fn validate_document_collection_limits(
+    document: &gltf::Document,
+    limits: &GltfDecodeLimits,
+) -> Result<(), gltf::Error> {
+    validate_document_count("node count", document.nodes().count(), limits.max_nodes)?;
+    validate_document_count("skin count", document.skins().count(), limits.max_skins)?;
+    validate_document_count("mesh count", document.meshes().count(), limits.max_meshes)?;
+    validate_document_count(
+        "material count",
+        document.materials().count(),
+        limits.max_materials,
+    )?;
+    validate_document_count(
+        "animation count",
+        document.animations().count(),
+        limits.max_animations,
+    )?;
+
+    let mut skin_joint_references = 0u64;
+    let node_count = document.as_json().nodes.len();
+    for (skin_index, raw_skin) in document.as_json().skins.iter().enumerate() {
+        for (joint_index, joint) in raw_skin.joints.iter().enumerate() {
+            if joint.value() >= node_count {
+                return Err(invalid_decode_source_error(format!(
+                    "glTF skin {skin_index} joint {joint_index} references node {}; node count is {node_count}",
+                    joint.value()
+                )));
+            }
+        }
+    }
+    for skin in document.skins() {
+        let joints = u64::try_from(skin.joints().count()).map_err(|_| {
+            invalid_document_limit_overflow(
+                "skin joint references",
+                limits.max_skin_joint_references,
+            )
+        })?;
+        skin_joint_references = skin_joint_references.checked_add(joints).ok_or_else(|| {
+            invalid_document_limit_overflow(
+                "skin joint references",
+                limits.max_skin_joint_references,
+            )
+        })?;
+    }
+    if skin_joint_references > limits.max_skin_joint_references {
+        return Err(invalid_document_limit_error(
+            "skin joint references",
+            skin_joint_references,
+            limits.max_skin_joint_references,
+        ));
+    }
+
+    let mut primitive_count = 0u64;
+    for mesh in document.meshes() {
+        let primitives = u64::try_from(mesh.primitives().count()).map_err(|_| {
+            invalid_document_limit_overflow("primitive count", limits.max_primitives)
+        })?;
+        primitive_count = primitive_count.checked_add(primitives).ok_or_else(|| {
+            invalid_document_limit_overflow("primitive count", limits.max_primitives)
+        })?;
+    }
+    if primitive_count > limits.max_primitives {
+        return Err(invalid_document_limit_error(
+            "primitive count",
+            primitive_count,
+            limits.max_primitives,
+        ));
+    }
+
+    let mut channel_count = 0u64;
+    let mut input_values = 0u64;
+    let mut output_values = 0u64;
+    for animation in document.animations() {
+        for (channel_index, channel) in animation.channels().enumerate() {
+            channel_count = channel_count.checked_add(1).ok_or_else(|| {
+                invalid_document_limit_overflow(
+                    "animation channel count",
+                    limits.max_animation_channels,
+                )
+            })?;
+            if channel_count > limits.max_animation_channels {
+                return Err(invalid_document_limit_error(
+                    "animation channel count",
+                    channel_count,
+                    limits.max_animation_channels,
+                ));
+            }
+            let channel_result = catch_unwind(AssertUnwindSafe(|| {
+                validate_document_animation_channel(document, &animation, &channel, channel_index)
+            }));
+            let (channel_inputs, channel_outputs) = match channel_result {
+                Ok(result) => result?,
+                Err(_) => {
+                    return Err(invalid_decode_source_error(format!(
+                        "glTF animation {} channel {channel_index} has an invalid sampler or accessor/target/node reference",
+                        animation.index()
+                    )))
+                }
+            };
+            input_values = input_values.checked_add(channel_inputs).ok_or_else(|| {
+                invalid_document_limit_overflow(
+                    "animation input key values",
+                    limits.max_animation_key_values,
+                )
+            })?;
+            if input_values > limits.max_animation_key_values {
+                return Err(invalid_document_limit_error(
+                    "animation input key values",
+                    input_values,
+                    limits.max_animation_key_values,
+                ));
+            }
+            output_values = output_values.checked_add(channel_outputs).ok_or_else(|| {
+                invalid_document_limit_overflow(
+                    "animation output key values",
+                    limits.max_animation_key_values,
+                )
+            })?;
+            if output_values > limits.max_animation_key_values {
+                return Err(invalid_document_limit_error(
+                    "animation output key values",
+                    output_values,
+                    limits.max_animation_key_values,
+                ));
+            }
+        }
+    }
+
     Ok(())
+}
+
+fn validate_document_count(field: &str, count: usize, limit: u64) -> Result<u64, gltf::Error> {
+    let actual = u64::try_from(count).map_err(|_| invalid_document_limit_overflow(field, limit))?;
+    if actual > limit {
+        return Err(invalid_document_limit_error(field, actual, limit));
+    }
+    Ok(actual)
+}
+
+fn validate_document_animation_channel(
+    document: &gltf::Document,
+    animation: &gltf::Animation<'_>,
+    channel: &gltf::animation::Channel<'_>,
+    channel_index: usize,
+) -> Result<(u64, u64), gltf::Error> {
+    let raw_animation = document
+        .as_json()
+        .animations
+        .get(animation.index())
+        .ok_or_else(|| {
+            invalid_decode_source_error(format!(
+                "glTF animation {} has an invalid document index",
+                animation.index()
+            ))
+        })?;
+    let raw_channel = raw_animation.channels.get(channel_index).ok_or_else(|| {
+        invalid_decode_source_error(format!(
+            "glTF animation {} channel {channel_index} has an invalid document index",
+            animation.index()
+        ))
+    })?;
+    let sampler_index = raw_channel.sampler.value();
+    let raw_sampler = raw_animation.samplers.get(sampler_index).ok_or_else(|| {
+        invalid_decode_source_error(format!(
+            "glTF animation {} channel {channel_index} has an invalid sampler reference",
+            animation.index()
+        ))
+    })?;
+    if raw_sampler.input.value() >= document.as_json().accessors.len()
+        || raw_sampler.output.value() >= document.as_json().accessors.len()
+    {
+        return Err(invalid_decode_source_error(format!(
+            "glTF animation {} channel {channel_index} has an invalid accessor reference",
+            animation.index()
+        )));
+    }
+    if raw_channel.target.node.value() >= document.as_json().nodes.len() {
+        return Err(invalid_decode_source_error(format!(
+            "glTF animation {} channel {channel_index} has an invalid target node reference",
+            animation.index()
+        )));
+    }
+    let sampler = channel.sampler();
+    let input_count = sampler.input().count();
+    let output_count = sampler.output().count();
+    let target = channel.target();
+    let components_per_key = match target.property() {
+        gltf::animation::Property::Translation
+        | gltf::animation::Property::Rotation
+        | gltf::animation::Property::Scale => 1,
+        gltf::animation::Property::MorphTargetWeights => target
+            .node()
+            .mesh()
+            .and_then(|mesh| {
+                mesh.primitives()
+                    .map(|primitive| primitive.morph_targets().len())
+                    .max()
+            })
+            .filter(|count| *count > 0)
+            .ok_or_else(|| {
+                invalid_decode_source_error(format!(
+                    "glTF animation {} channel {channel_index} targets a node without morph targets",
+                    animation.index()
+                ))
+            })?,
+    };
+    validate_animation_output_cardinality(
+        input_count,
+        matches!(
+            sampler.interpolation(),
+            gltf::animation::Interpolation::CubicSpline
+        ),
+        output_count,
+        components_per_key,
+    )
+    .map_err(|error| {
+        invalid_decode_source_error(format!(
+            "glTF animation {} channel {channel_index} has invalid output cardinality: {error}",
+            animation.index()
+        ))
+    })?;
+    Ok((
+        u64::try_from(input_count)
+            .map_err(|_| invalid_document_limit_overflow("animation input key values", u64::MAX))?,
+        u64::try_from(output_count).map_err(|_| {
+            invalid_document_limit_overflow("animation output key values", u64::MAX)
+        })?,
+    ))
 }
 
 fn invalid_document_limit_error(field: &str, actual: u64, limit: u64) -> gltf::Error {
@@ -2430,11 +2689,11 @@ mod tests {
         gltf_alpha_mode_or_default, image_format, import_images_with_budget, joint_edges,
         load_from_slice, material_extension_factors, read_data_uri, triangle_faces_from_indices,
         validate_animation_output_cardinality, validate_animation_quat, validate_animation_times,
-        validate_animation_vec3, validate_cpu_template, validate_material_texture_sources,
-        validate_parent_graph, CpuAnimationOutput, CpuImage, CpuMaterial, CpuMesh, CpuMorphTargets,
-        CpuNode, CpuPrimitive, CpuSkin, DecodedImageBudget, EncodedResourceBudget,
-        GltfAssetTemplate, GltfDecodeLimits, Interpolation, MaterialExtensionFactors,
-        MAX_GLTF_IMAGE_DIMENSION,
+        validate_animation_vec3, validate_cpu_template, validate_document_decode_limits,
+        validate_material_texture_sources, validate_parent_graph, CpuAnimationOutput, CpuImage,
+        CpuMaterial, CpuMesh, CpuMorphTargets, CpuNode, CpuPrimitive, CpuSkin, DecodedImageBudget,
+        EncodedResourceBudget, GltfAssetTemplate, GltfDecodeLimits, Interpolation,
+        MaterialExtensionFactors, MAX_GLTF_IMAGE_DIMENSION,
     };
     use crate::scene::AlphaMode;
     use crate::scene::SceneNode3d;
@@ -2482,11 +2741,52 @@ mod tests {
     }
 
     fn source_limits(max_source_bytes: u64, max_json_bytes: u64) -> GltfDecodeLimits {
-        let mut limits = GltfDecodeLimits::default();
-        limits.max_source_bytes = max_source_bytes;
-        limits.max_json_bytes = max_json_bytes;
-        limits
+        GltfDecodeLimits {
+            max_source_bytes,
+            max_json_bytes,
+            ..GltfDecodeLimits::default()
+        }
     }
+
+    const ANIMATION_FIXTURE: &str = r#"{
+        "asset": { "version": "2.0" },
+        "buffers": [{ "byteLength": 0 }],
+        "bufferViews": [{ "buffer": 0, "byteLength": 0 }],
+        "accessors": [
+            { "bufferView": 0, "componentType": 5126, "count": 2, "type": "SCALAR" },
+            { "bufferView": 0, "componentType": 5126, "count": 2, "type": "VEC3" }
+        ],
+        "nodes": [{}],
+        "animations": [{
+            "samplers": [{ "input": 0, "output": 1 }],
+            "channels": [{
+                "sampler": 0,
+                "target": { "node": 0, "path": "translation" }
+            }]
+        }]
+    }"#;
+
+    const CUBIC_ANIMATION_FIXTURE: &str = r#"{
+        "asset": { "version": "2.0" },
+        "buffers": [{ "byteLength": 0 }],
+        "bufferViews": [{ "buffer": 0, "byteLength": 0 }],
+        "accessors": [
+            { "bufferView": 0, "componentType": 5126, "count": 2, "type": "SCALAR" },
+            { "bufferView": 0, "componentType": 5126, "count": 6, "type": "VEC3" }
+        ],
+        "nodes": [{}],
+        "animations": [{
+            "samplers": [{
+                "input": 0,
+                "output": 1,
+                "interpolation": "CUBICSPLINE"
+            }],
+            "channels": [{
+                "sampler": 0,
+                "target": { "node": 0, "path": "translation" }
+            }]
+        }]
+    }"#;
 
     fn assert_invalid_data(error: gltf::Error) {
         assert!(matches!(
@@ -2519,6 +2819,166 @@ mod tests {
         assert_eq!(limits.max_accessor_elements, 100_000_000);
         assert_eq!(limits.max_accessor_bytes, 1024 * 1024 * 1024);
         assert_eq!(limits.max_external_resource_bytes, 1024 * 1024 * 1024);
+        assert_eq!(limits.max_nodes, 262_144);
+        assert_eq!(limits.max_skins, 65_536);
+        assert_eq!(limits.max_skin_joint_references, 262_144);
+        assert_eq!(limits.max_meshes, 262_144);
+        assert_eq!(limits.max_primitives, 262_144);
+        assert_eq!(limits.max_materials, 262_144);
+        assert_eq!(limits.max_animations, 64);
+        assert_eq!(limits.max_animation_channels, 65_536);
+        assert_eq!(limits.max_animation_key_values, 1_000_000);
+    }
+
+    #[test]
+    fn decode_cpu_limits_reject_template_collection_counts_before_import() {
+        let primitive_fixture = r#"{
+            "asset": { "version": "2.0" },
+            "buffers": [{ "byteLength": 0 }],
+            "bufferViews": [{ "buffer": 0, "byteLength": 0 }],
+            "accessors": [{
+                "bufferView": 0,
+                "componentType": 5126,
+                "count": 0,
+                "type": "VEC3",
+                "min": [0, 0, 0],
+                "max": [0, 0, 0]
+            }],
+            "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 } }] }]
+        }"#;
+        let cases: &[(&str, &str, fn(&mut GltfDecodeLimits))] = &[
+            (
+                r#"{ "asset": { "version": "2.0" }, "nodes": [{}] }"#,
+                "node count",
+                |limits| limits.max_nodes = 0,
+            ),
+            (
+                r#"{
+                    "asset": { "version": "2.0" },
+                    "nodes": [{}],
+                    "skins": [{ "joints": [0] }]
+                }"#,
+                "skin count",
+                |limits| limits.max_skins = 0,
+            ),
+            (
+                r#"{
+                    "asset": { "version": "2.0" },
+                    "nodes": [{}],
+                    "skins": [{ "joints": [0] }]
+                }"#,
+                "skin joint references",
+                |limits| limits.max_skin_joint_references = 0,
+            ),
+            (
+                r#"{
+                    "asset": { "version": "2.0" },
+                    "meshes": [{ "primitives": [] }]
+                }"#,
+                "mesh count",
+                |limits| limits.max_meshes = 0,
+            ),
+            (primitive_fixture, "primitive count", |limits| {
+                limits.max_primitives = 0
+            }),
+            (
+                r#"{
+                    "asset": { "version": "2.0" },
+                    "materials": [{}]
+                }"#,
+                "material count",
+                |limits| limits.max_materials = 0,
+            ),
+        ];
+
+        for (json, field, configure) in cases {
+            let mut limits = source_limits(json.len() as u64, json.len() as u64);
+            configure(&mut limits);
+            let error = decode_cpu_from_slice_with_limits(json.as_bytes(), &limits)
+                .expect_err("template collection limit must reject before import");
+            assert_invalid_data_message(error, &[field, "limit"]);
+        }
+    }
+
+    #[test]
+    fn decode_cpu_limits_reject_animation_collections_and_key_values() {
+        let mut limits = source_limits(
+            ANIMATION_FIXTURE.len() as u64,
+            ANIMATION_FIXTURE.len() as u64,
+        );
+        limits.max_animations = 0;
+        let error = decode_cpu_from_slice_with_limits(ANIMATION_FIXTURE.as_bytes(), &limits)
+            .expect_err("animation count limit must reject before import");
+        assert_invalid_data_message(error, &["animation count", "1", "0"]);
+
+        let mut limits = source_limits(
+            ANIMATION_FIXTURE.len() as u64,
+            ANIMATION_FIXTURE.len() as u64,
+        );
+        limits.max_animation_channels = 0;
+        let error = decode_cpu_from_slice_with_limits(ANIMATION_FIXTURE.as_bytes(), &limits)
+            .expect_err("animation channel limit must reject before import");
+        assert_invalid_data_message(error, &["animation channel count", "1", "0"]);
+
+        let mut limits = source_limits(
+            ANIMATION_FIXTURE.len() as u64,
+            ANIMATION_FIXTURE.len() as u64,
+        );
+        limits.max_animation_key_values = 1;
+        let error = decode_cpu_from_slice_with_limits(ANIMATION_FIXTURE.as_bytes(), &limits)
+            .expect_err("animation input value limit must reject before import");
+        assert_invalid_data_message(error, &["animation input key values", "2", "1"]);
+
+        let mut limits = source_limits(
+            CUBIC_ANIMATION_FIXTURE.len() as u64,
+            CUBIC_ANIMATION_FIXTURE.len() as u64,
+        );
+        limits.max_animation_key_values = 2;
+        let error = decode_cpu_from_slice_with_limits(CUBIC_ANIMATION_FIXTURE.as_bytes(), &limits)
+            .expect_err("cubic animation output value limit must reject before import");
+        assert_invalid_data_message(error, &["animation output key values", "6", "2"]);
+    }
+
+    #[test]
+    fn document_animation_reference_panics_become_invalid_data() {
+        let malformed_sampler = r#"{
+            "asset": { "version": "2.0" },
+            "nodes": [{}],
+            "animations": [{
+                "samplers": [],
+                "channels": [{
+                    "sampler": 0,
+                    "target": { "node": 0, "path": "translation" }
+                }]
+            }]
+        }"#;
+        let document = gltf::Gltf::from_slice_without_validation(malformed_sampler.as_bytes())
+            .expect("malformed sampler fixture should deserialize")
+            .document;
+        let error = validate_document_decode_limits(&document, &GltfDecodeLimits::default())
+            .expect_err("invalid sampler reference must reject without panicking");
+        assert_invalid_data_message(error, &["invalid sampler reference"]);
+
+        let malformed_target = ANIMATION_FIXTURE.replace("\"node\": 0", "\"node\": 9");
+        let limits = source_limits(malformed_target.len() as u64, malformed_target.len() as u64);
+        let error = decode_cpu_from_slice_with_limits(malformed_target.as_bytes(), &limits)
+            .expect_err("invalid target node reference must reject without panicking");
+        assert_invalid_data_message(error, &["invalid target node reference"]);
+    }
+
+    #[test]
+    fn document_skin_joint_reference_out_of_range_is_invalid_data() {
+        let malformed_skin = r#"{
+            "asset": { "version": "2.0" },
+            "nodes": [{}],
+            "skins": [{ "joints": [3] }]
+        }"#;
+        let document = gltf::Gltf::from_slice_without_validation(malformed_skin.as_bytes())
+            .expect("malformed skin fixture should deserialize")
+            .document;
+        let error = validate_document_decode_limits(&document, &GltfDecodeLimits::default())
+            .expect_err("out-of-range skin joint must reject before import");
+        assert_invalid_data_message(error, &["skin 0", "joint 0", "node 3"]);
     }
 
     #[test]
