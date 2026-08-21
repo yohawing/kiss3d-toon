@@ -23,8 +23,9 @@ use glamx::{Mat4, Pose3, Quat, Vec2, Vec3};
 use image::{DynamicImage, ImageFormat, ImageReader};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::convert::TryFrom;
-use std::io::{Cursor, Error as IoError, ErrorKind};
+use std::convert::{TryFrom, TryInto};
+use std::fs::File;
+use std::io::{Cursor, Error as IoError, ErrorKind, Read};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::rc::Rc;
@@ -33,6 +34,30 @@ use std::sync::Arc;
 const MAX_GLTF_IMAGE_DIMENSION: u32 = 16_384;
 const MAX_GLTF_IMAGE_DECODED_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_GLTF_DECODED_IMAGE_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Limits applied before parsing a CPU glTF decode source.
+///
+/// The struct is deliberately non-exhaustive so additional source or parser
+/// budgets can be added without breaking callers. Resource-specific limits
+/// (external URI bytes, accessors, images, and template expansion) remain
+/// separate until their shared contract is migrated.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GltfDecodeLimits {
+    /// Maximum source size accepted by either path or in-memory decode.
+    pub max_source_bytes: u64,
+    /// Maximum JSON document or GLB JSON chunk size.
+    pub max_json_bytes: u64,
+}
+
+impl Default for GltfDecodeLimits {
+    fn default() -> Self {
+        Self {
+            max_source_bytes: 1024 * 1024 * 1024,
+            max_json_bytes: 64 * 1024 * 1024,
+        }
+    }
+}
 
 /// Validates the number of animation output elements for one glTF channel.
 /// Vector and quaternion channels use one element per key; morph channels use
@@ -281,10 +306,20 @@ pub fn load_from_slice(bytes: &[u8]) -> Result<GltfModel, gltf::Error> {
 /// for a future worker-thread decode path.
 /// Image dimensions and aggregate decoded image bytes are bounded before the
 /// decoded images are retained in the template.
-/// This API does not enforce the renderer's aggregate source/buffer budget;
-/// callers handling untrusted files must run their source preflight first.
+/// The default source and JSON limits match the renderer's current parser
+/// preflight. Resource-specific source/buffer budgets remain separate.
 pub fn decode_cpu(path: &Path) -> Result<GltfAssetTemplate, gltf::Error> {
-    let gltf = gltf::Gltf::open(path)?;
+    decode_cpu_with_limits(path, &GltfDecodeLimits::default())
+}
+
+/// Decodes a glTF/GLB into an owned CPU template with explicit source limits.
+pub fn decode_cpu_with_limits(
+    path: &Path,
+    limits: &GltfDecodeLimits,
+) -> Result<GltfAssetTemplate, gltf::Error> {
+    let source = read_path_source_with_limits(path, limits)?;
+    validate_slice_source_limits(&source, limits)?;
+    let gltf = gltf::Gltf::from_slice(&source)?;
     let base = path.parent().unwrap_or_else(|| Path::new("./"));
     let gltf::Gltf { document, blob } = gltf;
     let buffers = gltf::import_buffers(&document, Some(base), blob)?;
@@ -298,9 +333,18 @@ pub fn decode_cpu(path: &Path) -> Result<GltfAssetTemplate, gltf::Error> {
 /// Decodes an in-memory glTF/GLB into an owned CPU template without GPU work.
 /// The returned template is opaque until a future CPU-to-GPU instantiate API is
 /// added; malformed input is reported as [`gltf::Error`]. Image dimensions and
-/// aggregate decoded image bytes are bounded, but the renderer's aggregate
-/// source/buffer budget is not enforced by this standalone API.
+/// aggregate decoded image bytes are bounded, and the default source/JSON
+/// limits match the renderer's current parser preflight.
 pub fn decode_cpu_from_slice(bytes: &[u8]) -> Result<GltfAssetTemplate, gltf::Error> {
+    decode_cpu_from_slice_with_limits(bytes, &GltfDecodeLimits::default())
+}
+
+/// Decodes an in-memory glTF/GLB into an owned CPU template with explicit source limits.
+pub fn decode_cpu_from_slice_with_limits(
+    bytes: &[u8],
+    limits: &GltfDecodeLimits,
+) -> Result<GltfAssetTemplate, gltf::Error> {
+    validate_slice_source_limits(bytes, limits)?;
     let gltf = gltf::Gltf::from_slice(bytes)?;
     let gltf::Gltf { document, blob } = gltf;
     let buffers = gltf::import_buffers(&document, None, blob)?;
@@ -316,6 +360,133 @@ fn loader_panic_error() -> gltf::Error {
         ErrorKind::InvalidData,
         "glTF loader rejected malformed document",
     ))
+}
+
+fn invalid_decode_source_error(message: impl Into<String>) -> gltf::Error {
+    gltf::Error::Io(IoError::new(ErrorKind::InvalidData, message.into()))
+}
+
+fn read_path_source_with_limits(
+    path: &Path,
+    limits: &GltfDecodeLimits,
+) -> Result<Vec<u8>, gltf::Error> {
+    let file = File::open(path).map_err(gltf::Error::Io)?;
+    let read_limit = limits
+        .max_source_bytes
+        .checked_add(1)
+        .ok_or_else(|| invalid_decode_source_error("glTF source limit overflowed"))?;
+    let mut source = Vec::new();
+    file.take(read_limit)
+        .read_to_end(&mut source)
+        .map_err(gltf::Error::Io)?;
+    let source_bytes = u64::try_from(source.len())
+        .map_err(|_| invalid_decode_source_error("glTF source length does not fit u64"))?;
+    validate_source_byte_limit(source_bytes, limits)?;
+    Ok(source)
+}
+
+fn validate_slice_source_limits(
+    bytes: &[u8],
+    limits: &GltfDecodeLimits,
+) -> Result<(), gltf::Error> {
+    let source_bytes = u64::try_from(bytes.len())
+        .map_err(|_| invalid_decode_source_error("glTF source length does not fit u64"))?;
+    validate_source_byte_limit(source_bytes, limits)?;
+
+    if bytes.len() >= 4 && bytes[..4] == *b"glTF" {
+        if bytes.len() < 12 {
+            return Err(invalid_decode_source_error("glTF GLB header is truncated"));
+        }
+        let header_tail: [u8; 8] = bytes[4..12].try_into().unwrap();
+        let declared_length = validate_glb_header_limits(source_bytes, &header_tail, limits)?;
+        if bytes.len() < 20 {
+            return Err(invalid_decode_source_error(
+                "glTF GLB JSON chunk header is truncated",
+            ));
+        }
+        let chunk_header: [u8; 8] = bytes[12..20].try_into().unwrap();
+        validate_glb_json_chunk_limits(declared_length, &chunk_header, limits)?;
+    } else {
+        validate_json_byte_limit(source_bytes, limits)?;
+    }
+    Ok(())
+}
+
+fn validate_source_byte_limit(
+    source_bytes: u64,
+    limits: &GltfDecodeLimits,
+) -> Result<(), gltf::Error> {
+    if source_bytes > limits.max_source_bytes {
+        return Err(invalid_decode_source_error(format!(
+            "glTF source is {source_bytes} bytes; limit is {} bytes",
+            limits.max_source_bytes
+        )));
+    }
+    Ok(())
+}
+
+fn validate_json_byte_limit(json_bytes: u64, limits: &GltfDecodeLimits) -> Result<(), gltf::Error> {
+    if json_bytes > limits.max_json_bytes {
+        return Err(invalid_decode_source_error(format!(
+            "glTF JSON document is {json_bytes} bytes; limit is {} bytes",
+            limits.max_json_bytes
+        )));
+    }
+    Ok(())
+}
+
+fn validate_glb_header_limits(
+    source_bytes: u64,
+    header_tail: &[u8; 8],
+    limits: &GltfDecodeLimits,
+) -> Result<u64, gltf::Error> {
+    let version = u32::from_le_bytes(header_tail[..4].try_into().unwrap());
+    if version != 2 {
+        return Err(invalid_decode_source_error(
+            "glTF GLB source requires version 2",
+        ));
+    }
+    let declared_length = u64::from(u32::from_le_bytes(header_tail[4..].try_into().unwrap()));
+    if declared_length > limits.max_source_bytes {
+        return Err(invalid_decode_source_error(format!(
+            "glTF GLB declares {declared_length} bytes; limit is {} bytes",
+            limits.max_source_bytes
+        )));
+    }
+    if declared_length != source_bytes {
+        return Err(invalid_decode_source_error(format!(
+            "glTF GLB declares {declared_length} bytes but source has {source_bytes} bytes"
+        )));
+    }
+    Ok(declared_length)
+}
+
+fn validate_glb_json_chunk_limits(
+    declared_length: u64,
+    chunk_header: &[u8; 8],
+    limits: &GltfDecodeLimits,
+) -> Result<(), gltf::Error> {
+    if &chunk_header[4..] != b"JSON" {
+        return Err(invalid_decode_source_error(
+            "glTF GLB source requires a JSON first chunk",
+        ));
+    }
+    let json_length = u64::from(u32::from_le_bytes(chunk_header[..4].try_into().unwrap()));
+    if json_length > limits.max_json_bytes {
+        return Err(invalid_decode_source_error(format!(
+            "glTF GLB JSON chunk is {json_length} bytes; limit is {} bytes",
+            limits.max_json_bytes
+        )));
+    }
+    let json_end = 20u64
+        .checked_add(json_length)
+        .ok_or_else(|| invalid_decode_source_error("glTF GLB JSON chunk length overflowed"))?;
+    if json_end > declared_length {
+        return Err(invalid_decode_source_error(format!(
+            "glTF GLB JSON chunk ends at {json_end} bytes beyond declared source length {declared_length}"
+        )));
+    }
+    Ok(())
 }
 
 fn import_images_with_budget(
@@ -1914,15 +2085,15 @@ fn morph_target_count(node: &gltf::Node<'_>) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::{
-        decode_cpu_from_slice, decode_image_bytes, extract_static_template,
-        finite_material_product_or, gltf_alpha_mode, gltf_alpha_mode_or_default, image_format,
-        import_images_with_budget, joint_edges, load_from_slice, material_extension_factors,
-        triangle_faces_from_indices, validate_animation_output_cardinality,
-        validate_animation_quat, validate_animation_times, validate_animation_vec3,
-        validate_cpu_template, validate_material_texture_sources, validate_parent_graph,
-        CpuAnimationOutput, CpuImage, CpuMaterial, CpuMesh, CpuMorphTargets, CpuNode, CpuPrimitive,
-        CpuSkin, DecodedImageBudget, GltfAssetTemplate, Interpolation, MaterialExtensionFactors,
-        MAX_GLTF_IMAGE_DIMENSION,
+        decode_cpu_from_slice, decode_cpu_from_slice_with_limits, decode_cpu_with_limits,
+        decode_image_bytes, extract_static_template, finite_material_product_or, gltf_alpha_mode,
+        gltf_alpha_mode_or_default, image_format, import_images_with_budget, joint_edges,
+        load_from_slice, material_extension_factors, triangle_faces_from_indices,
+        validate_animation_output_cardinality, validate_animation_quat, validate_animation_times,
+        validate_animation_vec3, validate_cpu_template, validate_material_texture_sources,
+        validate_parent_graph, CpuAnimationOutput, CpuImage, CpuMaterial, CpuMesh, CpuMorphTargets,
+        CpuNode, CpuPrimitive, CpuSkin, DecodedImageBudget, GltfAssetTemplate, GltfDecodeLimits,
+        Interpolation, MaterialExtensionFactors, MAX_GLTF_IMAGE_DIMENSION,
     };
     use crate::scene::AlphaMode;
     use crate::scene::SceneNode3d;
@@ -1930,6 +2101,7 @@ mod tests {
     use glamx::{Quat, Vec3};
     use image::{DynamicImage, GenericImageView, ImageFormat};
     use std::collections::HashSet;
+    use std::convert::TryInto;
     use std::fs;
     use std::io::Cursor;
     use std::path::PathBuf;
@@ -1966,6 +2138,129 @@ mod tests {
 
     fn fixture_template(bytes: &[u8]) -> GltfAssetTemplate {
         decode_cpu_from_slice(bytes).expect("template should validate")
+    }
+
+    fn source_limits(max_source_bytes: u64, max_json_bytes: u64) -> GltfDecodeLimits {
+        let mut limits = GltfDecodeLimits::default();
+        limits.max_source_bytes = max_source_bytes;
+        limits.max_json_bytes = max_json_bytes;
+        limits
+    }
+
+    fn assert_invalid_data(error: gltf::Error) {
+        assert!(matches!(
+            error,
+            gltf::Error::Io(error) if error.kind() == std::io::ErrorKind::InvalidData
+        ));
+    }
+
+    #[test]
+    fn gltf_decode_limits_default_matches_renderer_source_contract() {
+        let limits = GltfDecodeLimits::default();
+
+        assert_eq!(limits.max_source_bytes, 1024 * 1024 * 1024);
+        assert_eq!(limits.max_json_bytes, 64 * 1024 * 1024);
+    }
+
+    #[test]
+    fn decode_cpu_limits_reject_oversized_json_path_before_parser() {
+        let path = temp_image_path().with_extension("gltf");
+        let json = br#"{"asset":{"version":"2.0"}}"#;
+        fs::write(&path, json).expect("write JSON fixture");
+
+        let source_bytes = json.len() as u64;
+        assert!(decode_cpu_with_limits(&path, &source_limits(source_bytes, source_bytes)).is_ok());
+
+        let source_error =
+            decode_cpu_with_limits(&path, &source_limits(source_bytes - 1, source_bytes))
+                .expect_err("source limit must reject before parsing");
+        assert_invalid_data(source_error);
+        let json_error =
+            decode_cpu_with_limits(&path, &source_limits(source_bytes, source_bytes - 1))
+                .expect_err("JSON limit must reject before parsing");
+        assert_invalid_data(json_error);
+
+        fs::remove_file(path).expect("remove JSON fixture");
+    }
+
+    #[test]
+    fn decode_cpu_slice_limits_reject_oversized_json_before_parser() {
+        let json = br#"{"asset":{"version":"2.0"}}"#;
+        let source_bytes = json.len() as u64;
+
+        assert!(decode_cpu_from_slice_with_limits(
+            json,
+            &source_limits(source_bytes, source_bytes),
+        )
+        .is_ok());
+        let source_error =
+            decode_cpu_from_slice_with_limits(json, &source_limits(source_bytes - 1, source_bytes))
+                .expect_err("source limit must reject before parsing");
+        assert_invalid_data(source_error);
+        let json_error =
+            decode_cpu_from_slice_with_limits(json, &source_limits(source_bytes, source_bytes - 1))
+                .expect_err("JSON limit must reject before parsing");
+        assert_invalid_data(json_error);
+    }
+
+    #[test]
+    fn decode_cpu_slice_limits_reject_oversized_declared_glb_length() {
+        let mut glb = json_glb(r#"{"asset":{"version":"2.0"}}"#);
+        let source_bytes = glb.len() as u64;
+        let declared_length = (source_bytes + 1) as u32;
+        glb[8..12].copy_from_slice(&declared_length.to_le_bytes());
+
+        let error =
+            decode_cpu_from_slice_with_limits(&glb, &source_limits(source_bytes, source_bytes))
+                .expect_err("declared GLB length must reject before parsing");
+        assert_invalid_data(error);
+    }
+
+    #[test]
+    fn decode_cpu_slice_limits_reject_short_declared_glb_length() {
+        let mut glb = json_glb(r#"{"asset":{"version":"2.0"}}"#);
+        let source_bytes = glb.len() as u64;
+        let declared_length = (source_bytes - 1) as u32;
+        glb[8..12].copy_from_slice(&declared_length.to_le_bytes());
+
+        let error =
+            decode_cpu_from_slice_with_limits(&glb, &source_limits(source_bytes, source_bytes))
+                .expect_err("short declared GLB length must reject trailing data");
+        assert_invalid_data(error);
+    }
+
+    #[test]
+    fn decode_cpu_limits_reject_oversized_glb_json_path_before_parser() {
+        let path = temp_image_path().with_extension("glb");
+        let glb = json_glb(r#"{"asset":{"version":"2.0"}}"#);
+        let source_bytes = glb.len() as u64;
+        let json_bytes = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as u64;
+        fs::write(&path, &glb).expect("write GLB fixture");
+
+        assert!(decode_cpu_with_limits(&path, &source_limits(source_bytes, json_bytes)).is_ok());
+        let error = decode_cpu_with_limits(&path, &source_limits(source_bytes, json_bytes - 1))
+            .expect_err("GLB JSON limit must reject before parsing");
+        assert_invalid_data(error);
+
+        fs::remove_file(path).expect("remove GLB fixture");
+    }
+
+    #[test]
+    fn decode_cpu_slice_limits_reject_oversized_glb_json_chunk() {
+        let mut glb = json_glb(r#"{"asset":{"version":"2.0"}}"#);
+        let source_bytes = glb.len() as u64;
+        let json_length = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as u64;
+        assert!(
+            decode_cpu_from_slice_with_limits(&glb, &source_limits(source_bytes, json_length),)
+                .is_ok()
+        );
+
+        let oversized_json_length = (json_length + 1) as u32;
+        glb[12..16].copy_from_slice(&oversized_json_length.to_le_bytes());
+        let error =
+            decode_cpu_from_slice_with_limits(&glb, &source_limits(source_bytes, json_length))
+                .expect_err("JSON chunk limit must reject before parsing");
+        assert_invalid_data(error);
     }
 
     fn decode_single_material(alpha_fields: &str) -> CpuMaterial {
