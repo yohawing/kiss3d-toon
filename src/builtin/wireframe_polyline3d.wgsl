@@ -29,16 +29,19 @@ var<uniform> view: ViewUniforms;
 @group(1) @binding(0)
 var<uniform> model: ModelUniforms;
 
-// Edge storage buffer (bind group 1, binding 1)
-struct Edge {
-    point_a: vec3<f32>,
-    _pad_a: f32,
-    point_b: vec3<f32>,
-    _pad_b: f32,
-}
-
+// Edge storage buffer (bind group 1, binding 1): endpoint vertex indices.
 @group(1) @binding(1)
-var<storage, read> edges: array<Edge>;
+var<storage, read> edges: array<vec2<u32>>;
+
+// Mesh coords buffer (bind group 1, binding 2): tightly packed vec3<f32>
+// positions (12-byte stride), possibly written by a compute pass.
+@group(1) @binding(2)
+var<storage, read> coords: array<f32>;
+
+fn vertex_position(index: u32) -> vec3<f32> {
+    let base = index * 3u;
+    return vec3(coords[base], coords[base + 1u], coords[base + 2u]);
+}
 
 // Instance input from vertex buffers (reuses InstancesBuffer layout)
 struct InstanceInput {
@@ -78,6 +81,8 @@ fn vs_main(
     // Each 6 vertices form one edge quad
     let edge_index = vertex_index / 6u;
     let edge = edges[edge_index];
+    let point_a = vertex_position(edge.x);
+    let point_b = vertex_position(edge.y);
 
     // 6 vertices per line segment forming 2 triangles
     var positions = array<vec3<f32>, 6u>(
@@ -98,8 +103,8 @@ fn vs_main(
     );
 
     // Apply deformation, scale, model transform, and instance offset
-    let deformed_a = deformation * edge.point_a;
-    let deformed_b = deformation * edge.point_b;
+    let deformed_a = deformation * point_a;
+    let deformed_b = deformation * point_b;
     let scaled_a = deformed_a * model.scale;
     let scaled_b = deformed_b * model.scale;
     let model_a = model.transform * vec4(scaled_a, 1.0);

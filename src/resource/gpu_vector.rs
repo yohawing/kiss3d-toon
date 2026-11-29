@@ -110,6 +110,26 @@ impl<T: Pod + Zeroable> GPUVec<T> {
         self.usage
     }
 
+    /// Adds `usage` flags to the GPU buffer of this vector.
+    ///
+    /// An existing buffer that lacks them is dropped and re-uploaded by the next
+    /// [`load_to_gpu`](Self::load_to_gpu) when the data is still on RAM. A
+    /// GPU-only buffer (see [`prepare_gpu_writable`](Self::prepare_gpu_writable))
+    /// cannot be re-uploaded and keeps its current flags; check
+    /// `buffer().usage()` before binding it with the new usage.
+    #[inline]
+    pub fn add_usage(&mut self, usage: wgpu::BufferUsages) {
+        self.usage |= usage;
+        let lacks = self
+            .buffer
+            .as_ref()
+            .is_some_and(|b| !b.usage().contains(self.usage));
+        if lacks && self.data.is_some() {
+            self.buffer = None;
+            self.dirty = true;
+        }
+    }
+
     /// Loads the vector from the RAM to the GPU.
     ///
     /// If the vector is not available on RAM or already loaded to the GPU, nothing will happen.
