@@ -2,7 +2,7 @@ use crate::camera::Camera3d;
 use crate::context::Context;
 use crate::light::{LightCollection, LightType, MAX_LIGHTS};
 use crate::post_processing::{OIT_ACCUM_FORMAT, OIT_REVEAL_FORMAT};
-use crate::resource::vertex_index::VERTEX_INDEX_FORMAT;
+use crate::resource::vertex_index::{VertexIndex, VERTEX_INDEX_FORMAT};
 use crate::resource::{
     multisample_state, DynamicUniformBuffer, GpuData, GpuMesh3d, Material3d, PipelineCache,
     RenderContext, Texture,
@@ -261,15 +261,9 @@ struct WireframeModelUniforms {
     _padding: [f32; 2],       // 8 bytes at offset 104 to align to 16-byte boundary
 }
 
-/// Edge data in GPU format (matches shader struct).
-#[repr(C)]
-#[derive(Copy, Clone, Debug, Pod, Zeroable)]
-struct GpuEdge {
-    point_a: [f32; 3],
-    _pad_a: f32,
-    point_b: [f32; 3],
-    _pad_b: f32,
-}
+/// Edge data in GPU format (matches shader struct): the two endpoint vertex
+/// indices into the mesh coords buffer, which the shader reads positions from.
+type GpuEdge = [u32; 2];
 
 /// Model uniforms for point rendering.
 /// Layout must match wireframe_points.wgsl ModelUniforms struct.
@@ -323,10 +317,17 @@ pub struct ObjectMaterialGpuData {
     wireframe_edge_buffer: Option<wgpu::Buffer>,
     wireframe_edge_capacity: usize,
     wireframe_model_bind_group: Option<wgpu::BindGroup>,
-    /// Cached wireframe edges in local coordinates (built lazily from mesh).
-    wireframe_edges: Option<Vec<(Vec3, Vec3)>>,
+    /// Number of edges uploaded to `wireframe_edge_buffer` (built lazily from
+    /// the mesh faces), or `None` before the first build.
+    wireframe_num_edges: Option<usize>,
     /// Hash of mesh faces to detect when edges need rebuilding.
     wireframe_edges_mesh_hash: u64,
+    /// Whether the cached edges were deduplicated by endpoint position (CPU
+    /// coords available) rather than by vertex index (GPU-only coords).
+    wireframe_edges_position_deduped: bool,
+    /// Coords buffer the wireframe model bind group was built against; the bind
+    /// group is rebuilt when the mesh reallocates it.
+    wireframe_bound_coords: Option<wgpu::Buffer>,
     /// Cached wireframe model uniforms (written during prepare).
     wireframe_model_uniforms: WireframeModelUniforms,
     // Point rendering data (model uniforms are per-object)
@@ -346,6 +347,44 @@ pub struct ObjectMaterialGpuData {
 /// Initial element capacity of the per-object wireframe edge and point vertex
 /// storage buffers (created on first use, grown to the next power of two).
 const INITIAL_GPU_DATA_CAPACITY: usize = 1024;
+
+/// Builds the wireframe edge list (vertex index pairs) from triangle faces.
+///
+/// Each edge is emitted once so an edge shared by two triangles is not blended
+/// twice when the wireframe color is translucent. With CPU `coords`, edges are
+/// keyed by their endpoint positions (so seams with split vertices dedupe too);
+/// without them (GPU-only coords) they are keyed by the sorted index pair.
+/// Faces referencing a vertex at or past `num_coords` are skipped.
+fn build_wireframe_edges(
+    faces: &[[VertexIndex; 3]],
+    num_coords: usize,
+    coords: Option<&[Vec3]>,
+) -> Vec<GpuEdge> {
+    let key = |p: Vec3| [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()];
+    let mut seen_pos = std::collections::HashSet::new();
+    let mut seen_idx = std::collections::HashSet::new();
+    let mut edges = Vec::with_capacity(faces.len() * 3);
+    let num_coords = coords.map_or(num_coords, |c| c.len().min(num_coords));
+    for face in faces {
+        let [a, b, c] = *face;
+        if (a as usize) >= num_coords || (b as usize) >= num_coords || (c as usize) >= num_coords {
+            continue;
+        }
+        for (i, j) in [(a, b), (b, c), (c, a)] {
+            let unique = match coords {
+                Some(coords) => {
+                    let (ka, kb) = (key(coords[i as usize]), key(coords[j as usize]));
+                    seen_pos.insert(if ka <= kb { (ka, kb) } else { (kb, ka) })
+                }
+                None => seen_idx.insert((i.min(j), i.max(j))),
+            };
+            if unique {
+                edges.push([i, j]);
+            }
+        }
+    }
+    edges
+}
 
 impl ObjectMaterialGpuData {
     /// Creates new per-object GPU data.
@@ -386,8 +425,10 @@ impl ObjectMaterialGpuData {
             wireframe_edge_buffer: None,
             wireframe_edge_capacity: 0,
             wireframe_model_bind_group: None,
-            wireframe_edges: None,
+            wireframe_num_edges: None,
             wireframe_edges_mesh_hash: 0,
+            wireframe_edges_position_deduped: false,
+            wireframe_bound_coords: None,
             wireframe_model_uniforms: WireframeModelUniforms {
                 transform: [[0.0; 4]; 4],
                 scale: [0.0; 3],
@@ -1661,9 +1702,20 @@ impl ObjectMaterial {
                         },
                         count: None,
                     },
-                    // Edge storage buffer
+                    // Edge storage buffer (vertex index pairs)
                     wgpu::BindGroupLayoutEntry {
                         binding: 1,
+                        visibility: wgpu::ShaderStages::VERTEX,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    // Mesh coords buffer (endpoint positions, possibly GPU-written)
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
                         visibility: wgpu::ShaderStages::VERTEX,
                         ty: wgpu::BindingType::Buffer {
                             ty: wgpu::BufferBindingType::Storage { read_only: true },
@@ -2534,6 +2586,7 @@ impl ObjectMaterial {
         model_buffer: &wgpu::Buffer,
         edge_buffer: &wgpu::Buffer,
         edge_size: u64,
+        coords_buffer: &wgpu::Buffer,
     ) -> wgpu::BindGroup {
         let ctxt = Context::get();
         ctxt.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -2551,6 +2604,10 @@ impl ObjectMaterial {
                         offset: 0,
                         size: std::num::NonZeroU64::new(edge_size),
                     }),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: coords_buffer.as_entire_binding(),
                 },
             ],
         })
@@ -2917,11 +2974,7 @@ impl Material3d for ObjectMaterial {
         if render_wireframe {
             // Compute model uniforms (num_edges will be set in render when mesh is available)
             let wireframe_color = data.lines_color().unwrap_or(data.color());
-            let cached_num_edges = gpu_data
-                .wireframe_edges
-                .as_ref()
-                .map(|e| e.len())
-                .unwrap_or(0) as u32;
+            let cached_num_edges = gpu_data.wireframe_num_edges.unwrap_or(0) as u32;
             gpu_data.wireframe_model_uniforms = WireframeModelUniforms {
                 transform: formatted_transform.to_cols_array_2d(),
                 scale: scale.into(),
@@ -3222,7 +3275,14 @@ impl Material3d for ObjectMaterial {
         instances.colors.load_to_gpu();
         instances.deformations.load_to_gpu();
 
-        // Ensure mesh buffers are on GPU
+        // Ensure mesh buffers are on GPU. The wireframe reads endpoint positions
+        // from the coords buffer as a storage buffer.
+        if render_wireframe {
+            mesh.coords()
+                .write()
+                .unwrap()
+                .add_usage(wgpu::BufferUsages::STORAGE);
+        }
         mesh.coords().write().unwrap().load_to_gpu();
         mesh.uvs().write().unwrap().load_to_gpu();
         mesh.normals().write().unwrap().load_to_gpu();
@@ -3431,138 +3491,119 @@ impl Material3d for ObjectMaterial {
         }
 
         // Render wireframe (thick lines using polyline technique)
-        if render_wireframe {
+        'wireframe: {
+            if !render_wireframe {
+                break 'wireframe;
+            }
+            // Endpoint positions are read from the coords buffer in the shader, so
+            // the lines follow coords written on the GPU (e.g. compute skinning).
+            // A GPU-only buffer created without STORAGE cannot be bound.
+            if !coords_buf.usage().contains(wgpu::BufferUsages::STORAGE) {
+                break 'wireframe;
+            }
+
             // Build wireframe edges from mesh if needed
             // Use a simple hash of the faces buffer length as a cache key
-            let faces_len = mesh.faces().read().unwrap().len();
+            let faces_len = faces_buffer.len();
             let faces_hash = faces_len as u64;
+            let coords_on_ram = coords_buffer.data().is_some();
 
-            if gpu_data.wireframe_edges.is_none()
+            // Rebuild when the faces change, and once more when CPU coords become
+            // available for edges that were deduplicated by index only.
+            if gpu_data.wireframe_num_edges.is_none()
                 || gpu_data.wireframe_edges_mesh_hash != faces_hash
+                || (coords_on_ram && !gpu_data.wireframe_edges_position_deduped)
             {
-                let coords_guard = mesh.coords().read().unwrap();
-                let faces_guard = mesh.faces().read().unwrap();
+                if let Some(faces) = faces_buffer.data() {
+                    let edges = build_wireframe_edges(
+                        faces,
+                        coords_buffer.len(),
+                        coords_buffer.data().as_deref(),
+                    );
 
-                if let (Some(coords), Some(faces)) = (coords_guard.data(), faces_guard.data()) {
-                    // Each edge once, keyed by its endpoint positions (so seams with
-                    // split vertices dedupe too): an edge shared by two triangles must
-                    // not be blended twice when the wireframe color is translucent.
-                    let key = |p: Vec3| [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()];
-                    let mut seen = std::collections::HashSet::with_capacity(faces.len() * 2);
-                    let mut edges = Vec::with_capacity(faces.len() * 3);
-                    for face in faces.iter() {
-                        let idx_a = face[0] as usize;
-                        let idx_b = face[1] as usize;
-                        let idx_c = face[2] as usize;
-
-                        if idx_a < coords.len() && idx_b < coords.len() && idx_c < coords.len() {
-                            for (a, b) in [
-                                (coords[idx_a], coords[idx_b]),
-                                (coords[idx_b], coords[idx_c]),
-                                (coords[idx_c], coords[idx_a]),
-                            ] {
-                                let (ka, kb) = (key(a), key(b));
-                                if seen.insert(if ka <= kb { (ka, kb) } else { (kb, ka) }) {
-                                    edges.push((a, b));
-                                }
-                            }
-                        }
-                    }
-                    gpu_data.wireframe_edges = Some(edges);
+                    gpu_data.wireframe_num_edges = Some(edges.len());
                     gpu_data.wireframe_edges_mesh_hash = faces_hash;
+                    gpu_data.wireframe_edges_position_deduped = coords_on_ram;
+                    // Upload edges (geometry data) only when they are rebuilt.
+                    if !edges.is_empty() {
+                        let edge_buffer = gpu_data.ensure_edge_buffer_capacity(edges.len());
+                        ctxt.write_buffer(edge_buffer, 0, bytemuck::cast_slice(&edges));
+                    }
                     // Invalidate model bind group since edges changed
                     gpu_data.wireframe_model_bind_group = None;
                 }
             }
 
-            // Get edges info and convert to GPU format first
-            let (num_edges, gpu_edges) = {
-                let edges = match &gpu_data.wireframe_edges {
-                    Some(e) => e,
-                    None => return,
-                };
-                let num = edges.len();
-                if num == 0 {
-                    return;
-                }
-                let gpu_e: Vec<GpuEdge> = edges
-                    .iter()
-                    .map(|(a, b)| GpuEdge {
-                        point_a: (*a).into(),
-                        _pad_a: 0.0,
-                        point_b: (*b).into(),
-                        _pad_b: 0.0,
-                    })
-                    .collect();
-                (num, gpu_e)
+            let num_edges = match gpu_data.wireframe_num_edges {
+                Some(n) if n > 0 => n,
+                _ => break 'wireframe,
             };
 
-            // Now we can safely mutate gpu_data since edges borrow is done
-            {
-                // Load wireframe instance buffers to GPU
-                instances.lines_colors.load_to_gpu();
-                instances.lines_widths.load_to_gpu();
+            // Load wireframe instance buffers to GPU
+            instances.lines_colors.load_to_gpu();
+            instances.lines_widths.load_to_gpu();
 
-                let inst_lines_colors_buf = match instances.lines_colors.buffer() {
-                    Some(b) => b,
-                    None => return,
-                };
-                let inst_lines_widths_buf = match instances.lines_widths.buffer() {
-                    Some(b) => b,
-                    None => return,
-                };
+            let inst_lines_colors_buf = match instances.lines_colors.buffer() {
+                Some(b) => b,
+                None => break 'wireframe,
+            };
+            let inst_lines_widths_buf = match instances.lines_widths.buffer() {
+                Some(b) => b,
+                None => break 'wireframe,
+            };
 
-                // Ensure edge buffer capacity and upload edges (geometry data)
-                let edge_buffer = gpu_data.ensure_edge_buffer_capacity(num_edges);
-
-                ctxt.write_buffer(edge_buffer, 0, bytemuck::cast_slice(&gpu_edges));
-
-                // Update num_edges in model uniforms if it changed from prepare()
-                if gpu_data.wireframe_model_uniforms.num_edges != num_edges as u32 {
-                    gpu_data.wireframe_model_uniforms.num_edges = num_edges as u32;
-                    ctxt.write_buffer(
-                        &gpu_data.wireframe_model_uniform_buffer,
-                        0,
-                        bytemuck::bytes_of(&gpu_data.wireframe_model_uniforms),
-                    );
-                }
-
-                // Get or create wireframe model bind group (view bind group is shared)
-                if gpu_data.wireframe_model_bind_group.is_none() {
-                    let edge_size = (num_edges * std::mem::size_of::<GpuEdge>()) as u64;
-                    gpu_data.wireframe_model_bind_group = Some(
-                        self.create_wireframe_model_bind_group(
-                            &gpu_data.wireframe_model_uniform_buffer,
-                            gpu_data
-                                .wireframe_edge_buffer
-                                .as_ref()
-                                .expect("edge buffer was just ensured"),
-                            edge_size,
-                        ),
-                    );
-                }
-
-                let wireframe_model_bind_group =
-                    gpu_data.wireframe_model_bind_group.as_ref().unwrap();
-
-                let wireframe_pipeline = self.wireframe_pipeline.get(context.sample_count);
-                render_pass.set_pipeline(&wireframe_pipeline);
-                // Use shared view bind group (written once per frame)
-                render_pass.set_bind_group(0, &self.wireframe_view_bind_group, &[]);
-                render_pass.set_bind_group(1, wireframe_model_bind_group, &[]);
-
-                // Set instance vertex buffers (5 total: positions, colors, deformations, lines_colors, lines_widths)
-                render_pass.set_vertex_buffer(0, inst_positions_buf.slice(..));
-                render_pass.set_vertex_buffer(1, inst_colors_buf.slice(..));
-                render_pass.set_vertex_buffer(2, inst_deformations_buf.slice(..)); // Contains all 3 columns
-                render_pass.set_vertex_buffer(3, inst_lines_colors_buf.slice(..));
-                render_pass.set_vertex_buffer(4, inst_lines_widths_buf.slice(..));
-
-                // Draw: 6 vertices per edge (computed from vertex_index), num_instances instances
-                let num_vertices = (num_edges * 6) as u32;
-                render_pass.draw(0..num_vertices, 0..num_instances as u32);
-                Context::count_draw_call();
+            // Update num_edges in model uniforms if it changed from prepare()
+            if gpu_data.wireframe_model_uniforms.num_edges != num_edges as u32 {
+                gpu_data.wireframe_model_uniforms.num_edges = num_edges as u32;
+                ctxt.write_buffer(
+                    &gpu_data.wireframe_model_uniform_buffer,
+                    0,
+                    bytemuck::bytes_of(&gpu_data.wireframe_model_uniforms),
+                );
             }
+
+            // The mesh may reallocate its coords buffer (growth, usage upgrade,
+            // compute-writable preparation): rebind against the current one.
+            if gpu_data.wireframe_bound_coords.as_ref() != Some(coords_buf) {
+                gpu_data.wireframe_model_bind_group = None;
+            }
+
+            // Get or create wireframe model bind group (view bind group is shared)
+            if gpu_data.wireframe_model_bind_group.is_none() {
+                let edge_size = (num_edges * std::mem::size_of::<GpuEdge>()) as u64;
+                gpu_data.wireframe_model_bind_group = Some(
+                    self.create_wireframe_model_bind_group(
+                        &gpu_data.wireframe_model_uniform_buffer,
+                        gpu_data
+                            .wireframe_edge_buffer
+                            .as_ref()
+                            .expect("edge buffer is created with the edges"),
+                        edge_size,
+                        coords_buf,
+                    ),
+                );
+                gpu_data.wireframe_bound_coords = Some(coords_buf.clone());
+            }
+
+            let wireframe_model_bind_group = gpu_data.wireframe_model_bind_group.as_ref().unwrap();
+
+            let wireframe_pipeline = self.wireframe_pipeline.get(context.sample_count);
+            render_pass.set_pipeline(&wireframe_pipeline);
+            // Use shared view bind group (written once per frame)
+            render_pass.set_bind_group(0, &self.wireframe_view_bind_group, &[]);
+            render_pass.set_bind_group(1, wireframe_model_bind_group, &[]);
+
+            // Set instance vertex buffers (5 total: positions, colors, deformations, lines_colors, lines_widths)
+            render_pass.set_vertex_buffer(0, inst_positions_buf.slice(..));
+            render_pass.set_vertex_buffer(1, inst_colors_buf.slice(..));
+            render_pass.set_vertex_buffer(2, inst_deformations_buf.slice(..)); // Contains all 3 columns
+            render_pass.set_vertex_buffer(3, inst_lines_colors_buf.slice(..));
+            render_pass.set_vertex_buffer(4, inst_lines_widths_buf.slice(..));
+
+            // Draw: 6 vertices per edge (computed from vertex_index), num_instances instances
+            let num_vertices = (num_edges * 6) as u32;
+            render_pass.draw(0..num_vertices, 0..num_instances as u32);
+            Context::count_draw_call();
         }
 
         // Render points
@@ -3799,5 +3840,31 @@ mod tests {
             uv1_features.prepass_key(),
             ShaderFeatures(ShaderFeatures::DEFORM)
         );
+    }
+
+    #[test]
+    fn wireframe_edges_dedupe_by_position_or_by_index() {
+        // Two triangles sharing the edge 1-2, with vertex 2 split into 2 and 3
+        // (same position) as on a UV seam.
+        let coords = [
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(1.0, 1.0, 0.0),
+        ];
+        let faces: [[VertexIndex; 3]; 2] = [[0, 1, 2], [1, 4, 3]];
+
+        let by_position = build_wireframe_edges(&faces, coords.len(), Some(&coords));
+        assert_eq!(by_position.len(), 5);
+        assert!(by_position.iter().all(|e| (e[0] as usize) < coords.len()));
+
+        // GPU-only coords: the split seam vertex cannot be matched by position.
+        let by_index = build_wireframe_edges(&faces, coords.len(), None);
+        assert_eq!(by_index.len(), 6);
+
+        // Faces past the coords count are skipped.
+        assert!(build_wireframe_edges(&faces, 3, None).len() == 3);
+        assert_eq!(std::mem::size_of::<GpuEdge>(), 8);
     }
 }
