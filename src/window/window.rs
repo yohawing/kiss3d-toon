@@ -1320,12 +1320,55 @@ impl Window {
         T: Into<wgpu::SurfaceTarget<'static>>,
     {
         let (event_send, event_receive) = mpsc::channel();
-        let gpu_timing = setup.gpu_timing;
-        let shadow_resolution = setup.shadow_resolution;
-        let shadow_atlas_layers = setup.shadow_atlas_layers;
+        let embedded = EmbeddedSetup::new(&setup);
         let canvas =
             Canvas::try_open_embedded(surface_target, width, height, Some(setup), event_send)
                 .await?;
+        Ok(Self::from_embedded_canvas(canvas, event_receive, embedded))
+    }
+
+    /// Like [`Self::try_new_embedded`], but draws into an existing `CAMetalLayer`.
+    ///
+    /// Creating a surface from an `NSView` must happen on the main thread. A host
+    /// that renders on another thread creates and attaches the layer on the main
+    /// thread and passes it here; this call only touches the layer.
+    ///
+    /// # Safety
+    /// `layer` must point to a valid `CAMetalLayer` that outlives the window.
+    #[cfg(target_vendor = "apple")]
+    pub async unsafe fn try_new_embedded_core_animation_layer(
+        layer: *mut std::ffi::c_void,
+        width: u32,
+        height: u32,
+        setup: CanvasSetup,
+    ) -> Result<Window, CanvasOpenError> {
+        let (event_send, event_receive) = mpsc::channel();
+        let embedded = EmbeddedSetup::new(&setup);
+        // SAFETY: forwarded from the caller.
+        let canvas = unsafe {
+            Canvas::try_open_embedded_core_animation_layer(
+                layer,
+                width,
+                height,
+                Some(setup),
+                event_send,
+            )
+        }
+        .await?;
+        Ok(Self::from_embedded_canvas(canvas, event_receive, embedded))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn from_embedded_canvas(
+        canvas: Canvas,
+        event_receive: mpsc::Receiver<WindowEvent>,
+        embedded: EmbeddedSetup,
+    ) -> Window {
+        let EmbeddedSetup {
+            gpu_timing,
+            shadow_resolution,
+            shadow_atlas_layers,
+        } = embedded;
         let (width, height) = canvas.size();
         let canvas_surface_format = canvas.surface_format();
         let sample_count = canvas.sample_count();
@@ -1334,7 +1377,7 @@ impl Window {
         WindowCache::populate();
 
         let framebuffer_manager = FramebufferManager::new();
-        Ok(Window {
+        Window {
             should_close: false,
             first_frame: true,
             close_key: None,
@@ -1391,7 +1434,7 @@ impl Window {
             recording: None,
             #[cfg(feature = "rt_switcher")]
             raytracer: (None, false),
-        })
+        }
     }
 
     /// Creates a headless window: a render target backed by no actual window,
@@ -1516,6 +1559,25 @@ impl Drop for Window {
 
             // Finally, clear the wgpu context itself
             Context::reset();
+        }
+    }
+}
+
+/// Canvas settings the embedded constructors read before the setup is consumed.
+#[cfg(not(target_arch = "wasm32"))]
+struct EmbeddedSetup {
+    gpu_timing: bool,
+    shadow_resolution: u32,
+    shadow_atlas_layers: u32,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl EmbeddedSetup {
+    fn new(setup: &CanvasSetup) -> Self {
+        Self {
+            gpu_timing: setup.gpu_timing,
+            shadow_resolution: setup.shadow_resolution,
+            shadow_atlas_layers: setup.shadow_atlas_layers,
         }
     }
 }

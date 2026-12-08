@@ -1023,15 +1023,64 @@ impl WgpuCanvas {
     where
         T: Into<wgpu::SurfaceTarget<'static>>,
     {
+        Self::try_open_embedded_with(
+            |instance| instance.create_surface(surface_target),
+            width,
+            height,
+            canvas_setup,
+            out_events,
+        )
+        .await
+    }
+
+    /// Like [`Self::try_open_embedded`], but draws into an existing
+    /// `CAMetalLayer` instead of a window handle.
+    ///
+    /// Creating a surface from an `NSView` must happen on the main thread, so a
+    /// host that renders on another thread creates and attaches the layer on the
+    /// main thread and passes it here. Only the layer is touched by this call.
+    ///
+    /// # Safety
+    /// `layer` must point to a valid `CAMetalLayer` that outlives the canvas.
+    #[cfg(target_vendor = "apple")]
+    pub async unsafe fn try_open_embedded_core_animation_layer(
+        layer: *mut std::ffi::c_void,
+        width: u32,
+        height: u32,
+        canvas_setup: Option<CanvasSetup>,
+        out_events: Sender<WindowEvent>,
+    ) -> Result<Self, CanvasOpenError> {
+        Self::try_open_embedded_with(
+            // SAFETY: the caller guarantees a valid CAMetalLayer that outlives the canvas.
+            |instance| unsafe {
+                instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(layer))
+            },
+            width,
+            height,
+            canvas_setup,
+            out_events,
+        )
+        .await
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn try_open_embedded_with<F>(
+        create_surface: F,
+        width: u32,
+        height: u32,
+        canvas_setup: Option<CanvasSetup>,
+        out_events: Sender<WindowEvent>,
+    ) -> Result<Self, CanvasOpenError>
+    where
+        F: FnOnce(&wgpu::Instance) -> Result<wgpu::Surface<'static>, wgpu::CreateSurfaceError>,
+    {
         let canvas_setup = canvas_setup.unwrap_or_default();
         let width = width.max(1);
         let height = height.max(1);
 
         let (surface, surface_format) = if Context::is_initialized() {
             let ctxt = Context::get();
-            let surface = ctxt
-                .instance
-                .create_surface(surface_target)
+            let surface = create_surface(&ctxt.instance)
                 .map_err(|error| CanvasOpenError::Surface(error.to_string()))?;
             let surface_caps = surface.get_capabilities(&ctxt.adapter);
             let enabled_features = ctxt.device.features();
@@ -1049,8 +1098,7 @@ impl WgpuCanvas {
                 backends: wgpu::Backends::all(),
                 ..wgpu::InstanceDescriptor::new_without_display_handle()
             });
-            let surface = instance
-                .create_surface(surface_target)
+            let surface = create_surface(&instance)
                 .map_err(|error| CanvasOpenError::Surface(error.to_string()))?;
             let adapter = instance
                 .request_adapter(&wgpu::RequestAdapterOptions {

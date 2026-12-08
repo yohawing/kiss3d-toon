@@ -199,6 +199,33 @@ impl Canvas {
         })
     }
 
+    /// Like [`Self::try_open_embedded`], but draws into an existing `CAMetalLayer`.
+    ///
+    /// # Safety
+    /// `layer` must point to a valid `CAMetalLayer` that outlives the canvas.
+    #[cfg(target_vendor = "apple")]
+    pub async unsafe fn try_open_embedded_core_animation_layer(
+        layer: *mut std::ffi::c_void,
+        width: u32,
+        height: u32,
+        canvas_setup: Option<CanvasSetup>,
+        out_events: Sender<WindowEvent>,
+    ) -> Result<Self, CanvasOpenError> {
+        Ok(Canvas {
+            // SAFETY: forwarded from the caller.
+            canvas: unsafe {
+                WgpuCanvas::try_open_embedded_core_animation_layer(
+                    layer,
+                    width,
+                    height,
+                    canvas_setup,
+                    out_events,
+                )
+            }
+            .await?,
+        })
+    }
+
     /// Poll all events that occurred since the last call to this method.
     pub fn poll_events(&mut self) {
         self.canvas.poll_events()
