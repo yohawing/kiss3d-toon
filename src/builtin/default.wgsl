@@ -1279,6 +1279,10 @@ fn shade(in: VertexOutput) -> vec4<f32> {
         @if(!uv1) {
             let normal_sample = textureSample(t_normal, s_normal, uv).rgb;
             var tangent_normal = normal_sample * 2.0 - 1.0;
+            // Two-channel (BC5 / RG) normal maps store X and Y only: rebuild Z.
+            @if(normal_map_rg) {
+                tangent_normal.z = sqrt(saturate(1.0 - dot(tangent_normal.xy, tangent_normal.xy)));
+            }
             // Normal maps use the OpenGL convention (green = +Y pointing "up" in the
             // image), but our texture V increases downward (V=0 at the top) and the
             // cotangent frame's bitangent follows +V — so the green channel must be
@@ -1293,6 +1297,10 @@ fn shade(in: VertexOutput) -> vec4<f32> {
             let normal_use_uv1 = (uv_mask & UV_MAP_NORMAL) != 0u;
             let normal_sample = textureSample(t_normal, s_normal, select(uv, uv1, normal_use_uv1)).rgb;
             var tangent_normal = normal_sample * 2.0 - 1.0;
+            // Two-channel (BC5 / RG) normal maps store X and Y only: rebuild Z.
+            @if(normal_map_rg) {
+                tangent_normal.z = sqrt(saturate(1.0 - dot(tangent_normal.xy, tangent_normal.xy)));
+            }
             tangent_normal.y = -tangent_normal.y;
             let tbn = cotangent_frame(
                 N,

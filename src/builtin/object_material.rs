@@ -726,10 +726,12 @@ impl ShaderFeatures {
     const REFLECTOR: u32 = 1 << 15;
     const SPECULAR_TINT_MAP: u32 = 1 << 16;
     const UV1: u32 = 1 << 17;
+    /// The normal map stores only X and Y (BC5 / RG): the shader rebuilds Z.
+    const NORMAL_MAP_RG: u32 = 1 << 18;
 
     /// `(WESL feature name, bit)` — names MUST match the `@if(...)` flags in
     /// `default.wgsl`.
-    const TABLE: [(&'static str, u32); 18] = [
+    const TABLE: [(&'static str, u32); 19] = [
         ("deform", Self::DEFORM),
         ("clustered", Self::CLUSTERED),
         ("shadows", Self::SHADOWS),
@@ -748,6 +750,7 @@ impl ShaderFeatures {
         ("reflector", Self::REFLECTOR),
         ("specular_tint_map", Self::SPECULAR_TINT_MAP),
         ("uv1", Self::UV1),
+        ("normal_map_rg", Self::NORMAL_MAP_RG),
     ];
 
     #[inline]
@@ -2383,6 +2386,11 @@ impl ObjectMaterial {
             .with(ShaderFeatures::FOG, self.fog_has.get())
             .with(ShaderFeatures::SSAO, self.ssao_has.get())
             .with(ShaderFeatures::NORMAL_MAP, data.normal_map().is_some())
+            .with(
+                ShaderFeatures::NORMAL_MAP_RG,
+                data.normal_map()
+                    .is_some_and(|t| t.texture.format().components() == 2),
+            )
             .with(
                 ShaderFeatures::MR_MAP,
                 data.metallic_roughness_map().is_some(),
