@@ -286,6 +286,94 @@ pub trait Material3d {
         render_pass: &mut wgpu::RenderPass<'_>,
         context: &RenderContext,
     );
+
+    /// Resolves the draw [`render`](Self::render) would encode, for a render
+    /// bundle, instead of encoding it (see
+    /// [`SceneNode3d::set_render_bundle`](crate::scene::SceneNode3d::set_render_bundle)).
+    ///
+    /// Returns [`BundleDraw::Unsupported`] when the object's drawing can't be
+    /// expressed as one [`BundledDraw`] (the group is then drawn directly). The
+    /// default does so for every object.
+    fn bundle_draw(
+        &mut self,
+        _pass: usize,
+        _transform: Pose3,
+        _scale: Vec3,
+        _camera: &mut dyn Camera3d,
+        _lights: &LightCollection,
+        _data: &ObjectData3d,
+        _mesh: &mut GpuMesh3d,
+        _instances: &mut InstancesBuffer3d,
+        _gpu_data: &mut dyn GpuData,
+        _context: &RenderContext,
+    ) -> BundleDraw {
+        BundleDraw::Unsupported
+    }
+}
+
+/// What an object contributes to a render bundle (see [`Material3d::bundle_draw`]).
+pub enum BundleDraw {
+    /// Nothing to draw in this phase.
+    Skip,
+    /// One indexed draw.
+    Draw(BundledDraw),
+    /// The object can't be bundled; its group is drawn directly.
+    Unsupported,
+}
+
+/// One indexed draw with all of its state resolved: the pipeline, bind groups,
+/// vertex and index buffers. Equal draws (same handles, offsets and counts)
+/// encode the same commands, which is how a recorded bundle is known to be
+/// still valid.
+#[derive(Clone, PartialEq)]
+pub struct BundledDraw {
+    /// The render pipeline.
+    pub pipeline: std::rc::Rc<wgpu::RenderPipeline>,
+    /// Bind groups by group index, each with its dynamic offsets.
+    pub bind_groups: [Option<(wgpu::BindGroup, Option<u32>)>; 4],
+    /// Vertex buffers by slot (bound whole).
+    pub vertex_buffers: [Option<wgpu::Buffer>; 8],
+    /// The index buffer (bound whole).
+    pub index_buffer: wgpu::Buffer,
+    /// Index format of `index_buffer`.
+    pub index_format: wgpu::IndexFormat,
+    /// Indices drawn.
+    pub index_count: u32,
+    /// Instances drawn.
+    pub instance_count: u32,
+}
+
+macro_rules! encode_bundled_draw {
+    ($draw:expr, $encoder:expr) => {{
+        let draw = $draw;
+        let encoder = $encoder;
+        encoder.set_pipeline(&draw.pipeline);
+        for (index, group) in draw.bind_groups.iter().enumerate() {
+            if let Some((group, offset)) = group {
+                let offsets = offset.as_slice();
+                encoder.set_bind_group(index as u32, group, offsets);
+            }
+        }
+        for (slot, buffer) in draw.vertex_buffers.iter().enumerate() {
+            if let Some(buffer) = buffer {
+                encoder.set_vertex_buffer(slot as u32, buffer.slice(..));
+            }
+        }
+        encoder.set_index_buffer(draw.index_buffer.slice(..), draw.index_format);
+        encoder.draw_indexed(0..draw.index_count, 0, 0..draw.instance_count);
+    }};
+}
+
+impl BundledDraw {
+    /// Encodes the draw into a render pass.
+    pub fn encode(&self, pass: &mut wgpu::RenderPass<'_>) {
+        encode_bundled_draw!(self, pass);
+    }
+
+    /// Encodes the draw into a render bundle.
+    pub fn encode_bundle<'a>(&'a self, encoder: &mut wgpu::RenderBundleEncoder<'a>) {
+        encode_bundled_draw!(self, encoder);
+    }
 }
 
 /// Context passed to 2D materials during rendering.

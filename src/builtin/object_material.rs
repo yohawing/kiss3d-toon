@@ -4,8 +4,8 @@ use crate::light::{LightCollection, LightType, MAX_LIGHTS};
 use crate::post_processing::{OIT_ACCUM_FORMAT, OIT_REVEAL_FORMAT};
 use crate::resource::vertex_index::{VertexIndex, VERTEX_INDEX_FORMAT};
 use crate::resource::{
-    multisample_state, GpuData, GpuMesh3d, Material3d, PipelineCache, RenderContext,
-    SlotUniformBuffer, Texture, UniformSlot,
+    multisample_state, BundleDraw, BundledDraw, GpuData, GpuMesh3d, Material3d, PipelineCache,
+    RenderContext, SlotUniformBuffer, Texture, UniformSlot,
 };
 use crate::scene::{InstancesBuffer3d, ObjectData3d};
 use bytemuck::{Pod, Zeroable};
@@ -3318,6 +3318,47 @@ impl Material3d for ObjectMaterial {
         render_pass: &mut wgpu::RenderPass<'_>,
         context: &RenderContext,
     ) {
+        self.draw_object(data, mesh, instances, gpu_data, context, Some(render_pass));
+    }
+
+    fn bundle_draw(
+        &mut self,
+        _pass: usize,
+        _transform: Pose3,
+        _scale: Vec3,
+        _camera: &mut dyn Camera3d,
+        _lights: &LightCollection,
+        data: &ObjectData3d,
+        mesh: &mut GpuMesh3d,
+        instances: &mut InstancesBuffer3d,
+        gpu_data: &mut dyn GpuData,
+        context: &RenderContext,
+    ) -> BundleDraw {
+        // Wireframe and point overlays are separate draws, and a reflector's
+        // texture follows its reflection target: those are drawn directly.
+        if data.lines_width() > 0.0 || data.points_size() > 0.0 || data.reflector().is_some() {
+            return BundleDraw::Unsupported;
+        }
+        match self.draw_object(data, mesh, instances, gpu_data, context, None) {
+            Some(draw) => BundleDraw::Draw(draw),
+            None => BundleDraw::Skip,
+        }
+    }
+}
+
+impl ObjectMaterial {
+    /// Draws an object: its surface, then its wireframe and point overlays, into
+    /// `pass`. With no pass, returns the surface draw resolved for a render
+    /// bundle instead (the caller has checked there are no overlays).
+    fn draw_object(
+        &mut self,
+        data: &ObjectData3d,
+        mesh: &mut GpuMesh3d,
+        instances: &mut InstancesBuffer3d,
+        gpu_data: &mut dyn GpuData,
+        context: &RenderContext,
+        mut pass: Option<&mut wgpu::RenderPass<'_>>,
+    ) -> Option<BundledDraw> {
         let ctxt = Context::get();
 
         // A reflector surface is excluded from every reflection capture: it would
@@ -3325,7 +3366,7 @@ impl Material3d for ObjectMaterial {
         // and a mirror doesn't render other mirrors (v1). Its own surface is thus
         // absent from its reflection too (the floor doesn't reflect itself).
         if self.capture_mode.get() && data.reflector().is_some() {
-            return;
+            return None;
         }
 
         // Order-independent transparency phase split: opaque surfaces (and all
@@ -3352,7 +3393,7 @@ impl Material3d for ObjectMaterial {
 
         // Nothing to render
         if !render_surface && !render_wireframe && !render_points {
-            return;
+            return None;
         }
 
         // Build the group-0 (view + shadow) bind group for this pass BEFORE taking
@@ -3410,7 +3451,7 @@ impl Material3d for ObjectMaterial {
         let faces_buffer = mesh.faces().read().unwrap();
         let colors_buffer = mesh.colors().read().unwrap();
         let Some(colors_buf) = colors_buffer.buffer() else {
-            return;
+            return None;
         };
         // The opt-in UV1 stream is bound only when a map samples it.
         let uvs1 = mesh.uvs1().filter(|_| data.texture_uv_sets().uses_uv1());
@@ -3426,19 +3467,19 @@ impl Material3d for ObjectMaterial {
 
         let coords_buf = match coords_buffer.buffer() {
             Some(b) => b,
-            None => return,
+            None => return None,
         };
         let uvs_buf = match uvs_buffer.buffer() {
             Some(b) => b,
-            None => return,
+            None => return None,
         };
         let normals_buf = match normals_buffer.buffer() {
             Some(b) => b,
-            None => return,
+            None => return None,
         };
         let faces_buf = match faces_buffer.buffer() {
             Some(b) => b,
-            None => return,
+            None => return None,
         };
 
         // Get instance buffers
@@ -3454,7 +3495,7 @@ impl Material3d for ObjectMaterial {
                 instances.colors.buffer(),
                 instances.deformations.buffer(),
             ) else {
-                return;
+                return None;
             };
             [p, c, d]
         };
@@ -3568,39 +3609,54 @@ impl Material3d for ObjectMaterial {
             let object_bind_group = self.object_bind_group.as_ref().unwrap();
             let view_bind_group = self.frame_shadow_group.as_ref().unwrap();
 
-            render_pass.set_pipeline(&pipeline);
-            // Group 0: view (frame uniforms + IBL + shadow atlas/uniforms at 10-14).
-            render_pass.set_bind_group(0, view_bind_group, &[]);
-            // Use dynamic offset for object uniforms!
-            render_pass.set_bind_group(1, object_bind_group, &[object_offset]);
-            // Group 2: combined material textures (albedo + PBR maps).
-            render_pass.set_bind_group(2, texture_bind_group, &[]);
-            // Group 3: per-object deform data (joint palette + skin streams + morph
-            // deltas + control uniform), deform pipeline only.
-            if use_deform {
-                render_pass.set_bind_group(3, data.deform_bind_group().unwrap(), &[]);
+            let draw = BundledDraw {
+                pipeline,
+                bind_groups: [
+                    // Group 0: view (frame uniforms + IBL + shadow atlas/uniforms at
+                    // 10-14).
+                    Some((view_bind_group.clone(), None)),
+                    // Use dynamic offset for object uniforms!
+                    Some((object_bind_group.clone(), Some(object_offset))),
+                    // Group 2: combined material textures (albedo + PBR maps).
+                    Some((texture_bind_group.clone(), None)),
+                    // Group 3: per-object deform data (joint palette + skin streams +
+                    // morph deltas + control uniform), deform pipeline only.
+                    use_deform.then(|| (data.deform_bind_group().unwrap().clone(), None)),
+                ],
+                // Mesh data, then the instance buffers (no per-frame conversion
+                // needed). The deform pipeline uses the same layout — deform data is
+                // read from group-3 storage buffers by index.
+                vertex_buffers: [
+                    Some(coords_buf.clone()),
+                    Some(uvs_buf.clone()),
+                    Some(normals_buf.clone()),
+                    Some(inst_positions_buf.clone()),
+                    Some(inst_colors_buf.clone()),
+                    Some(inst_deformations_buf.clone()),
+                    Some(colors_buf.clone()),
+                    if features.has(ShaderFeatures::UV1) {
+                        Some(uv1_buf.unwrap().clone())
+                    } else {
+                        None
+                    },
+                ],
+                index_buffer: faces_buf.clone(),
+                index_format: VERTEX_INDEX_FORMAT,
+                index_count: mesh.num_indices(),
+                instance_count: num_instances as u32,
+            };
+            match pass.as_mut() {
+                Some(render_pass) => {
+                    draw.encode(render_pass);
+                    Context::count_draw_call();
+                }
+                // Resolving for a render bundle: overlays are drawn directly.
+                None => return Some(draw),
             }
-
-            // Set vertex buffers for mesh data. The deform pipeline uses the same
-            // layout — deform data is read from group-3 storage buffers by index.
-            render_pass.set_vertex_buffer(0, coords_buf.slice(..));
-            render_pass.set_vertex_buffer(1, uvs_buf.slice(..));
-            render_pass.set_vertex_buffer(2, normals_buf.slice(..));
-
-            // Set instance buffers directly (no per-frame conversion needed)
-            render_pass.set_vertex_buffer(3, inst_positions_buf.slice(..));
-            render_pass.set_vertex_buffer(4, inst_colors_buf.slice(..));
-            render_pass.set_vertex_buffer(5, inst_deformations_buf.slice(..));
-            render_pass.set_vertex_buffer(6, colors_buf.slice(..));
-            if features.has(ShaderFeatures::UV1) {
-                render_pass.set_vertex_buffer(7, uv1_buf.unwrap().slice(..));
-            }
-
-            render_pass.set_index_buffer(faces_buf.slice(..), VERTEX_INDEX_FORMAT);
-
-            render_pass.draw_indexed(0..mesh.num_indices(), 0, 0..num_instances as u32);
-            Context::count_draw_call();
         }
+
+        // The overlays below only draw into a render pass.
+        let render_pass = pass?;
 
         // Render wireframe (thick lines using polyline technique)
         'wireframe: {
@@ -3748,11 +3804,11 @@ impl Material3d for ObjectMaterial {
             let (num_vertices, gpu_vertices) = {
                 let vertices = match &gpu_data.points_vertices {
                     Some(v) => v,
-                    None => return,
+                    None => return None,
                 };
                 let num = vertices.len();
                 if num == 0 {
-                    return;
+                    return None;
                 }
                 let gpu_v: Vec<GpuVertex> = vertices
                     .iter()
@@ -3772,11 +3828,11 @@ impl Material3d for ObjectMaterial {
 
                 let inst_points_colors_buf = match instances.points_colors.buffer() {
                     Some(b) => b,
-                    None => return,
+                    None => return None,
                 };
                 let inst_points_sizes_buf = match instances.points_sizes.buffer() {
                     Some(b) => b,
-                    None => return,
+                    None => return None,
                 };
 
                 // Ensure vertex buffer capacity and upload vertices (geometry data)
@@ -3830,6 +3886,7 @@ impl Material3d for ObjectMaterial {
                 Context::count_draw_call();
             }
         }
+        None
     }
 }
 
