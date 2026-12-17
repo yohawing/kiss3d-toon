@@ -11,9 +11,11 @@
 //! pipelines). The default test therefore uses **combinatorial** coverage (all-off,
 //! all-on, every single feature, every pair of features, and each-feature-omitted),
 //! which catches the single-feature and pairwise-interaction failure class, and then
-//! renders real scenes/effects that instantiate every other shader. A literal,
-//! exhaustive `2^N` sweep is provided as an `#[ignore]`d test for thorough local /
-//! nightly runs (`cargo test -- --ignored`).
+//! renders real scenes/effects that instantiate every other shader. A three-way
+//! sweep (every value of every three features, the others all off or all on) is
+//! provided as an `#[ignore]`d test for thorough local / nightly runs
+//! (`cargo test -- --ignored`); the literal `2^N` sweep (over a million
+//! pipelines at 20 features) never finishes.
 //!
 //! CI runs on a GPU-less `ubuntu-latest` runner, so the workflow installs Mesa's
 //! software Vulkan driver (lavapipe). If no adapter is found the test *skips* (so a
@@ -363,15 +365,33 @@ mod tests {
         });
     }
 
-    /// Exhaustive: builds the real pipeline for ALL `2^FEATURE_COUNT` object-shader
-    /// variants. Minutes-long (tens of thousands of pipelines), so `#[ignore]`d — run
-    /// on demand with `cargo test -- --ignored`.
+    /// Feature masks over `n` bits with at most three bits on, and their
+    /// complements: every combination of values of any three features, with
+    /// the other features all off or all on.
+    fn three_way_masks(n: u32) -> Vec<u32> {
+        let full = (1u32 << n) - 1;
+        // i <= j <= k repeats bits, so this yields every mask of 1 to 3 bits.
+        let few = (0..n).flat_map(|i| {
+            (i..n).flat_map(move |j| (j..n).map(move |k| (1 << i) | (1 << j) | (1 << k)))
+        });
+        let mut masks: Vec<u32> = std::iter::once(0)
+            .chain(few)
+            .flat_map(|m| [m, full & !m])
+            .collect();
+        masks.sort_unstable();
+        masks.dedup();
+        masks
+    }
+
+    /// Three-way: builds the real pipeline for every [`three_way_masks`]
+    /// object-shader variant (a few thousand). Minutes-long, so `#[ignore]`d —
+    /// run on demand with `cargo test -- --ignored`.
     #[test]
-    #[ignore = "exhaustive 2^N object-shader pipeline build; minutes-long, run on demand"]
-    fn all_object_shader_variants_exhaustive() {
+    #[ignore = "three-way object-shader pipeline sweep; minutes-long, run on demand"]
+    fn object_shader_variants_three_way() {
         crate::pollster::block_on(async {
             if !adapter_available().await {
-                eprintln!("shader-validity (exhaustive): no GPU adapter, skipping");
+                eprintln!("shader-validity (three-way): no GPU adapter, skipping");
                 return;
             }
             let _surface = OffscreenSurface::new(64, 64).await;
@@ -379,12 +399,16 @@ mod tests {
             let scope = ctxt.device.push_error_scope(wgpu::ErrorFilter::Validation);
             let mat = ObjectMaterial::new();
             let mut built = 0usize;
-            for bits in 0..(1u32 << ObjectMaterial::FEATURE_COUNT) {
+            let masks = three_way_masks(ObjectMaterial::FEATURE_COUNT);
+            for &bits in &masks {
                 if mat.try_instantiate_variant_for_test(bits, 1) {
                     built += 1;
                 }
             }
-            eprintln!("exhaustive: built {built} object-material variants");
+            eprintln!(
+                "three-way: built {built} of {} object-material variants",
+                masks.len()
+            );
             let err = scope.pop().await;
             assert!(err.is_none(), "shader validation error: {:?}", err);
         });
