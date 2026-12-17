@@ -327,6 +327,9 @@ struct ObjectUniforms {
     // Volume params: (thickness, attenuation_distance, unlit, uv_set_mask).
     // attenuation_distance < 0 means infinite (no tint).
     volume: vec4<f32>,
+    // Per-map texture transforms (`scene::TextureUvTransforms`): the two rows of
+    // a 2x3 matrix each (xyz), in UV_MAP_* bit order. Read by `uv_transform` only.
+    uv_transforms: array<vec4<f32>, 12>,
 }
 
 @group(1) @binding(0)
@@ -962,6 +965,23 @@ fn vs_main(vertex: VertexInput, instance: InstanceInput, @builtin(vertex_index) 
 
 // === Fragment Shader ===
 
+// `uv` through the texture transform of map `slot` (the UV_MAP_* bit index).
+@if(uv_transform) fn transform_uv(slot: u32, uv: vec2<f32>) -> vec2<f32> {
+    let p = vec3<f32>(uv, 1.0);
+    return vec2<f32>(
+        dot(object.uv_transforms[slot * 2u].xyz, p),
+        dot(object.uv_transforms[slot * 2u + 1u].xyz, p)
+    );
+}
+
+// A UV derivative through the linear (2x2) part of map `slot`'s transform.
+@if(uv_transform) fn transform_duv(slot: u32, duv: vec2<f32>) -> vec2<f32> {
+    return vec2<f32>(
+        dot(object.uv_transforms[slot * 2u].xy, duv),
+        dot(object.uv_transforms[slot * 2u + 1u].xy, duv)
+    );
+}
+
 // Builds a world-space tangent frame (TBN) from screen-space derivatives of the
 // world position and texture coordinates (Mikkelsen's cotangent frame), so no
 // per-vertex tangents are needed. Columns are (T, B, N).
@@ -1247,9 +1267,32 @@ fn shade(in: VertexOutput) -> vec4<f32> {
         }
     }
 
+    // Texture coordinates of each map: its UV set, then its texture transform.
+    var uv_base = uv;
+    var uv_mr = uv;
+    var uv_normal = uv;
+    var uv_ao = uv;
+    var uv_emissive = uv;
+    var uv_specular = uv;
+    @if(uv1) {
+        uv_base = select(uv, uv1, (uv_mask & UV_MAP_BASE_COLOR) != 0u);
+        uv_mr = select(uv, uv1, (uv_mask & UV_MAP_METALLIC_ROUGHNESS) != 0u);
+        uv_normal = select(uv, uv1, (uv_mask & UV_MAP_NORMAL) != 0u);
+        uv_ao = select(uv, uv1, (uv_mask & UV_MAP_AO) != 0u);
+        uv_emissive = select(uv, uv1, (uv_mask & UV_MAP_EMISSIVE) != 0u);
+        uv_specular = select(uv, uv1, (uv_mask & UV_MAP_SPECULAR_TINT) != 0u);
+    }
+    @if(uv_transform) {
+        uv_base = transform_uv(0u, uv_base);
+        uv_mr = transform_uv(1u, uv_mr);
+        uv_normal = transform_uv(2u, uv_normal);
+        uv_ao = transform_uv(3u, uv_ao);
+        uv_emissive = transform_uv(4u, uv_emissive);
+        uv_specular = transform_uv(5u, uv_specular);
+    }
+
     // Sample albedo texture and combine with vertex/object color
-    @if(!uv1) let albedo_tex = textureSample(t_diffuse, s_diffuse, uv);
-    @if(uv1)  let albedo_tex = textureSample(t_diffuse, s_diffuse, select(uv, uv1, (uv_mask & UV_MAP_BASE_COLOR) != 0u));
+    let albedo_tex = textureSample(t_diffuse, s_diffuse, uv_base);
     let base_color = in.vert_color * object.color;
     let albedo = (albedo_tex * base_color).rgb;
 
@@ -1266,8 +1309,7 @@ fn shade(in: VertexOutput) -> vec4<f32> {
     var roughness = object.roughness;
 
     @if(mr_map) {
-        @if(!uv1) let mr = textureSample(t_metallic_roughness, s_metallic_roughness, uv);
-        @if(uv1)  let mr = textureSample(t_metallic_roughness, s_metallic_roughness, select(uv, uv1, (uv_mask & UV_MAP_METALLIC_ROUGHNESS) != 0u));
+        let mr = textureSample(t_metallic_roughness, s_metallic_roughness, uv_mr);
         // glTF convention: B = metallic, G = roughness
         metallic *= mr.b;
         roughness *= mr.g;
@@ -1280,41 +1322,33 @@ fn shade(in: VertexOutput) -> vec4<f32> {
     var N = normalize(in.world_normal);
 
     @if(normal_map) {
-        @if(!uv1) {
-            let normal_sample = textureSample(t_normal, s_normal, uv).rgb;
-            var tangent_normal = normal_sample * 2.0 - 1.0;
-            // Two-channel (BC5 / RG) normal maps store X and Y only: rebuild Z.
-            @if(normal_map_rg) {
-                tangent_normal.z = sqrt(saturate(1.0 - dot(tangent_normal.xy, tangent_normal.xy)));
-            }
-            // Normal maps use the OpenGL convention (green = +Y pointing "up" in the
-            // image), but our texture V increases downward (V=0 at the top) and the
-            // cotangent frame's bitangent follows +V — so the green channel must be
-            // negated, otherwise all relief reads inverted (bumps look like dents).
-            tangent_normal.y = -tangent_normal.y;
-            // UV-aligned cotangent frame (same basis parallax uses), so tangent-space
-            // normals are oriented consistently with the texture coordinates.
-            let tbn = cotangent_frame(N, dpos_dx, dpos_dy, duv_dx, duv_dy);
-            N = normalize(tbn * tangent_normal);
+        let normal_sample = textureSample(t_normal, s_normal, uv_normal).rgb;
+        var tangent_normal = normal_sample * 2.0 - 1.0;
+        // Two-channel (BC5 / RG) normal maps store X and Y only: rebuild Z.
+        @if(normal_map_rg) {
+            tangent_normal.z = sqrt(saturate(1.0 - dot(tangent_normal.xy, tangent_normal.xy)));
         }
+        // Normal maps use the OpenGL convention (green = +Y pointing "up" in the
+        // image), but our texture V increases downward (V=0 at the top) and the
+        // cotangent frame's bitangent follows +V — so the green channel must be
+        // negated, otherwise all relief reads inverted (bumps look like dents).
+        tangent_normal.y = -tangent_normal.y;
+        // UV-aligned cotangent frame (same basis parallax uses), so tangent-space
+        // normals are oriented consistently with the texture coordinates the map
+        // samples: its UV set's derivatives, through its texture transform.
+        var normal_duv_dx = duv_dx;
+        var normal_duv_dy = duv_dy;
         @if(uv1) {
             let normal_use_uv1 = (uv_mask & UV_MAP_NORMAL) != 0u;
-            let normal_sample = textureSample(t_normal, s_normal, select(uv, uv1, normal_use_uv1)).rgb;
-            var tangent_normal = normal_sample * 2.0 - 1.0;
-            // Two-channel (BC5 / RG) normal maps store X and Y only: rebuild Z.
-            @if(normal_map_rg) {
-                tangent_normal.z = sqrt(saturate(1.0 - dot(tangent_normal.xy, tangent_normal.xy)));
-            }
-            tangent_normal.y = -tangent_normal.y;
-            let tbn = cotangent_frame(
-                N,
-                dpos_dx,
-                dpos_dy,
-                select(duv_dx, duv1_dx, normal_use_uv1),
-                select(duv_dy, duv1_dy, normal_use_uv1)
-            );
-            N = normalize(tbn * tangent_normal);
+            normal_duv_dx = select(duv_dx, duv1_dx, normal_use_uv1);
+            normal_duv_dy = select(duv_dy, duv1_dy, normal_use_uv1);
         }
+        @if(uv_transform) {
+            normal_duv_dx = transform_duv(2u, normal_duv_dx);
+            normal_duv_dy = transform_duv(2u, normal_duv_dy);
+        }
+        let tbn = cotangent_frame(N, dpos_dx, dpos_dy, normal_duv_dx, normal_duv_dy);
+        N = normalize(tbn * tangent_normal);
     }
 
     // Transform normal to view space for lighting
@@ -1328,8 +1362,7 @@ fn shade(in: VertexOutput) -> vec4<f32> {
     // Sample ambient occlusion (texture map × screen-space SSAO).
     var ao = 1.0;
     @if(ao_map) {
-        @if(!uv1) ao = textureSample(t_ao, s_ao, uv).r;
-        @if(uv1)  ao = textureSample(t_ao, s_ao, select(uv, uv1, (uv_mask & UV_MAP_AO) != 0u)).r;
+        ao = textureSample(t_ao, s_ao, uv_ao).r;
     }
     // Screen-space AO (present only in the `ssao` variant — the feature mirrors the
     // per-frame SSAO-enabled flag), sampled by framebuffer texel.
@@ -1341,8 +1374,7 @@ fn shade(in: VertexOutput) -> vec4<f32> {
     // Sample emissive
     var emissive = object.emissive.rgb;
     @if(emissive_map) {
-        @if(!uv1) let emissive_sample = textureSample(t_emissive, s_emissive, uv).rgb;
-        @if(uv1)  let emissive_sample = textureSample(t_emissive, s_emissive, select(uv, uv1, (uv_mask & UV_MAP_EMISSIVE) != 0u)).rgb;
+        let emissive_sample = textureSample(t_emissive, s_emissive, uv_emissive).rgb;
         emissive = emissive * emissive_sample;
     }
 
@@ -1357,8 +1389,7 @@ fn shade(in: VertexOutput) -> vec4<f32> {
     // metals use the albedo.
     var specular_tint = object.specular_tint.rgb;
     @if(specular_tint_map) {
-        @if(!uv1) specular_tint *= textureSample(t_specular_tint, s_specular_tint, uv).rgb;
-        @if(uv1)  specular_tint *= textureSample(t_specular_tint, s_specular_tint, select(uv, uv1, (uv_mask & UV_MAP_SPECULAR_TINT) != 0u)).rgb;
+        specular_tint *= textureSample(t_specular_tint, s_specular_tint, uv_specular).rgb;
     }
     let dielectric_f0 = 0.16 * object.reflectance * object.reflectance * specular_tint;
     let F0 = mix(dielectric_f0, albedo, metallic);

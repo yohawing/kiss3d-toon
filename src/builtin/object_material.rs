@@ -227,6 +227,10 @@ struct ObjectUniforms {
     // unlit, uv_set_mask). attenuation_distance < 0 means "infinite" (no tint).
     // uv_set_mask packs TextureUvSets bits (0 = all maps sample UV0).
     volume: [f32; 4],
+    // Per-map texture transforms (TextureUvTransforms), two rows of a 2x3 matrix
+    // each (xyz), in TextureUvSets bit order. Read only by the `uv_transform`
+    // variant.
+    uv_transforms: [[f32; 4]; 12],
 }
 
 /// View uniforms for wireframe rendering (includes viewport).
@@ -728,10 +732,12 @@ impl ShaderFeatures {
     const UV1: u32 = 1 << 17;
     /// The normal map stores only X and Y (BC5 / RG): the shader rebuilds Z.
     const NORMAL_MAP_RG: u32 = 1 << 18;
+    /// Some map samples through a non-identity texture transform.
+    const UV_TRANSFORM: u32 = 1 << 19;
 
     /// `(WESL feature name, bit)` — names MUST match the `@if(...)` flags in
     /// `default.wgsl`.
-    const TABLE: [(&'static str, u32); 19] = [
+    const TABLE: [(&'static str, u32); 20] = [
         ("deform", Self::DEFORM),
         ("clustered", Self::CLUSTERED),
         ("shadows", Self::SHADOWS),
@@ -751,6 +757,7 @@ impl ShaderFeatures {
         ("specular_tint_map", Self::SPECULAR_TINT_MAP),
         ("uv1", Self::UV1),
         ("normal_map_rg", Self::NORMAL_MAP_RG),
+        ("uv_transform", Self::UV_TRANSFORM),
     ];
 
     #[inline]
@@ -2407,6 +2414,10 @@ impl ObjectMaterial {
             .with(ShaderFeatures::TRANSMISSION, data.transmission() > 0.0)
             .with(ShaderFeatures::REFLECTOR, data.reflector().is_some())
             .with(ShaderFeatures::UV1, use_uv1)
+            .with(
+                ShaderFeatures::UV_TRANSFORM,
+                !data.texture_uv_transforms().is_identity(),
+            )
     }
 
     /// Rebuilds the shared frame bind group (group 0) from the current per-view
@@ -2970,6 +2981,15 @@ impl Material3d for ObjectMaterial {
                     if data.unlit() { 1.0 } else { 0.0 },
                     data.texture_uv_sets().bits() as f32,
                 ]
+            },
+            uv_transforms: {
+                let mut rows = [[0.0; 4]; 12];
+                for (i, t) in data.texture_uv_transforms().maps().iter().enumerate() {
+                    for (j, &[a, b, c]) in t.0.iter().enumerate() {
+                        rows[i * 2 + j] = [a, b, c, 0.0];
+                    }
+                }
+                rows
             },
         };
 
@@ -3804,7 +3824,7 @@ mod tests {
 
     #[test]
     fn uv1_keeps_default_layouts_and_uniform_size_identical() {
-        assert_eq!(std::mem::size_of::<ObjectUniforms>(), 432);
+        assert_eq!(std::mem::size_of::<ObjectUniforms>(), 624);
         let plain = surface_vertex_buffer_layouts();
         assert_eq!(plain.len(), 7);
         let with_uv1 = surface_vertex_buffer_layouts_uv1();
@@ -3847,6 +3867,31 @@ mod tests {
         assert_eq!(
             uv1_features.prepass_key(),
             ShaderFeatures(ShaderFeatures::DEFORM)
+        );
+    }
+
+    #[test]
+    fn uv_transform_variant_transforms_every_map() {
+        let maps = ShaderFeatures::default()
+            .with(ShaderFeatures::NORMAL_MAP, true)
+            .with(ShaderFeatures::MR_MAP, true)
+            .with(ShaderFeatures::AO_MAP, true)
+            .with(ShaderFeatures::EMISSIVE_MAP, true)
+            .with(ShaderFeatures::SPECULAR_TINT_MAP, true);
+        let plain = compile_object_wgsl(maps);
+        assert!(!plain.contains("transform_uv"));
+        for uv1 in [false, true] {
+            let wgsl = compile_object_wgsl(
+                maps.with(ShaderFeatures::UV_TRANSFORM, true)
+                    .with(ShaderFeatures::UV1, uv1),
+            );
+            assert!(wgsl.contains("transform_uv"));
+            assert!(wgsl.contains("transform_duv"));
+            assert_eq!(wgsl.contains("tex_coord1"), uv1);
+        }
+        assert_eq!(
+            maps.with(ShaderFeatures::UV_TRANSFORM, true).prepass_key(),
+            ShaderFeatures::default()
         );
     }
 

@@ -197,6 +197,9 @@ struct ShadowModelUniforms {
     /// Base color (RGBA). Only read by the transmittance pass (to tint the
     /// shadow by translucent occluders); the depth pass ignores it.
     color: [f32; 4],
+    /// Base-color texture transform rows (`uv' = (dot(r0.xyz, uv1), dot(r1.xyz,
+    /// uv1))`), read by the transmittance pass only.
+    base_uv_transform: [[f32; 4]; 2],
 }
 
 /// Aligned stride of the dynamic per-view/per-object buffers (256 satisfies the
@@ -1717,7 +1720,7 @@ impl ShadowMapper {
         let mut has_transparent = false;
         scene
             .data()
-            .collect_shadow_models(&mut |transform, scale, color| {
+            .collect_shadow_models(&mut |transform, scale, color, base_uv| {
                 has_transparent |= color.a < OPAQUE_ALPHA_THRESHOLD;
                 let scale_mat = glamx::Mat3::from_diagonal(scale).to_cols_array_2d();
                 models.push(ShadowModelUniforms {
@@ -1728,6 +1731,7 @@ impl ShadowMapper {
                         [scale_mat[2][0], scale_mat[2][1], scale_mat[2][2], 0.0],
                     ],
                     color: [color.r, color.g, color.b, color.a],
+                    base_uv_transform: base_uv.0.map(|[a, b, c]| [a, b, c, 0.0]),
                 });
             });
 

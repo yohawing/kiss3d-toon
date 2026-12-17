@@ -308,7 +308,8 @@ impl SceneNodeData3d {
         }
     }
 
-    /// Collects the world transform and scale of every shadow-casting object.
+    /// Collects the world transform, scale, color and base-color texture
+    /// transform of every shadow-casting object.
     ///
     /// Used by the rasterizer's shadow pre-pass: the callback is invoked once per
     /// renderable surface object, in the same traversal order [`render_depth_only`]
@@ -316,11 +317,21 @@ impl SceneNodeData3d {
     ///
     /// [`render_depth_only`]: Self::render_depth_only
     #[doc(hidden)]
-    pub fn collect_shadow_models(&self, f: &mut dyn FnMut(Pose3, Vec3, Color)) {
+    pub fn collect_shadow_models(
+        &self,
+        f: &mut dyn FnMut(Pose3, Vec3, Color, crate::scene::UvTransform),
+    ) {
         if self.visible {
             if let Some(ref o) = self.object {
                 if o.casts_shadows() {
-                    f(self.world_transform, self.world_scale, o.data().color());
+                    let data = o.data();
+                    f(
+                        self.world_transform,
+                        self.world_scale,
+                        data.color(),
+                        data.texture_uv_transforms()
+                            .map(crate::scene::TextureUvSets::BASE_COLOR),
+                    );
                 }
             }
             for c in self.children.iter() {
@@ -2604,6 +2615,16 @@ impl SceneNode3d {
     #[inline]
     pub fn set_texture_uv_sets(&mut self, uv_sets: crate::scene::TextureUvSets) -> Self {
         self.apply_to_object_mut(&mut |o| o.set_texture_uv_sets(uv_sets));
+        self.clone()
+    }
+
+    /// Sets the per-map texture-coordinate transforms on this node.
+    #[inline]
+    pub fn set_texture_uv_transforms(
+        &mut self,
+        transforms: crate::scene::TextureUvTransforms,
+    ) -> Self {
+        self.apply_to_object_mut(&mut |o| o.set_texture_uv_transforms(transforms));
         self.clone()
     }
 

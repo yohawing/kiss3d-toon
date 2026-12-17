@@ -28,6 +28,8 @@ struct ModelUniforms {
     transform: mat4x4<f32>,
     scale: mat3x3<f32>,
     color: vec4<f32>,
+    // Base-color texture transform: the two rows of a 2x3 matrix (xyz).
+    base_uv_transform: array<vec4<f32>, 2>,
 }
 
 @group(1) @binding(0)
@@ -148,6 +150,15 @@ fn vs_main(
     return out;
 }
 
+// The base-color map's texture transform, as `default.wgsl` applies it.
+fn base_uv(uv: vec2<f32>) -> vec2<f32> {
+    let p = vec3<f32>(uv, 1.0);
+    return vec2<f32>(
+        dot(model.base_uv_transform[0].xyz, p),
+        dot(model.base_uv_transform[1].xyz, p)
+    );
+}
+
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // Surface color = base color × albedo texture. Colored transmittance of a
@@ -155,7 +166,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // rgb = 1) leave light untouched (T = 1); as opacity rises the occluder dims
     // and tints the light by its color. The blend multiplies this into the
     // accumulated transmittance.
-    let albedo = model.color.rgb * in.color * textureSample(t_albedo, s_albedo, in.uv).rgb;
+    let albedo = model.color.rgb * in.color * textureSample(t_albedo, s_albedo, base_uv(in.uv)).rgb;
     let a = model.color.a;
     let t = vec3<f32>(1.0) - a * (vec3<f32>(1.0) - albedo);
     return vec4<f32>(t, 1.0);

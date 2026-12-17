@@ -368,6 +368,97 @@ impl TextureUvSets {
     }
 }
 
+/// A 2D affine texture-coordinate transform, `uv' = M * (u, v, 1)`, stored as
+/// the two rows of the 2x3 matrix `M`.
+#[derive(Copy, Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct UvTransform(pub [[f32; 3]; 2]);
+
+impl Default for UvTransform {
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
+impl UvTransform {
+    /// Samples the texture at the mesh's texture coordinates.
+    pub const IDENTITY: Self = Self([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]);
+
+    /// `KHR_texture_transform`: `T * R * S`, scaling first, then rotating by
+    /// `rotation` radians, then offsetting. The rotation turns the way three.js
+    /// and the Khronos `TextureTransformTest` sample do (`R = [[cos, sin],
+    /// [-sin, cos]]` in texture space, where V points down).
+    pub fn from_offset_rotation_scale(offset: [f32; 2], rotation: f32, scale: [f32; 2]) -> Self {
+        let (sin, cos) = rotation.sin_cos();
+        Self([
+            [cos * scale[0], sin * scale[1], offset[0]],
+            [-sin * scale[0], cos * scale[1], offset[1]],
+        ])
+    }
+
+    /// Whether this samples the untransformed coordinates.
+    pub fn is_identity(&self) -> bool {
+        *self == Self::IDENTITY
+    }
+
+    /// `uv` through this transform.
+    pub fn apply(&self, uv: [f32; 2]) -> [f32; 2] {
+        let [a, b] = self.0;
+        [
+            a[0] * uv[0] + a[1] * uv[1] + a[2],
+            b[0] * uv[0] + b[1] * uv[1] + b[2],
+        ]
+    }
+}
+
+/// Per-map texture-coordinate transforms for
+/// [`ObjectMaterial`](crate::builtin::ObjectMaterial), applied after the map's
+/// UV set ([`TextureUvSets`]) is chosen.
+///
+/// Maps are named by the [`TextureUvSets`] bits; the height map is never
+/// transformed. When every transform is the identity (the default), the shader
+/// variant without transforms is used.
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct TextureUvTransforms([UvTransform; 6]);
+
+impl TextureUvTransforms {
+    /// Index of a map's transform, from its single [`TextureUvSets`] bit.
+    const fn slot(bit: u32) -> Option<usize> {
+        if bit.count_ones() == 1 && bit <= TextureUvSets::SPECULAR_TINT {
+            Some(bit.trailing_zeros() as usize)
+        } else {
+            None
+        }
+    }
+
+    /// The transform of the map identified by `bit` (a [`TextureUvSets`] bit);
+    /// the identity for the height map or an unknown bit.
+    pub fn map(&self, bit: u32) -> UvTransform {
+        Self::slot(bit).map_or(UvTransform::IDENTITY, |i| self.0[i])
+    }
+
+    /// Returns a copy with the transform of the map identified by `bit` (a
+    /// [`TextureUvSets`] bit) set. The height map and unknown bits are ignored.
+    pub fn with_map(mut self, bit: u32, transform: UvTransform) -> Self {
+        if let Some(i) = Self::slot(bit) {
+            self.0[i] = transform;
+        }
+        self
+    }
+
+    /// Whether every map samples untransformed coordinates.
+    pub fn is_identity(&self) -> bool {
+        self.0.iter().all(UvTransform::is_identity)
+    }
+
+    /// The transforms in [`TextureUvSets`] bit order: base color,
+    /// metallic-roughness, normal, AO, emissive, specular tint.
+    pub fn maps(&self) -> &[UvTransform; 6] {
+        &self.0
+    }
+}
+
 /// Monotonic counter handing out a unique default segmentation id to each new
 /// object. Starts at 1 so that 0 stays reserved for "background" (empty pixels)
 /// in the segmentation auxiliary render output.
@@ -467,6 +558,8 @@ pub struct ObjectData3d {
     specular_tint_map: Option<Arc<Texture>>,
     /// Per-map UV channel selection (`0` = UV0, `1` = UV1).
     texture_uv_sets: TextureUvSets,
+    /// Per-map texture-coordinate transforms.
+    texture_uv_transforms: TextureUvTransforms,
     /// Height/displacement map for parallax mapping (grayscale; brighter = higher).
     height_map: Option<Arc<Texture>>,
     /// Parallax displacement scale (surface depth in UV units). `0` disables it.
@@ -968,6 +1061,12 @@ impl ObjectData3d {
         self.texture_uv_sets
     }
 
+    /// Returns this object's per-map texture-coordinate transforms.
+    #[inline]
+    pub fn texture_uv_transforms(&self) -> &TextureUvTransforms {
+        &self.texture_uv_transforms
+    }
+
     /// Returns a reference to this object's height/displacement map (parallax).
     #[inline]
     pub fn height_map(&self) -> Option<&Arc<Texture>> {
@@ -1253,6 +1352,7 @@ impl Object3d {
             emissive_map: None,
             specular_tint_map: None,
             texture_uv_sets: TextureUvSets::default(),
+            texture_uv_transforms: TextureUvTransforms::default(),
             height_map: None,
             parallax_scale: 0.1,
             parallax_layers: 16.0,
@@ -2221,6 +2321,18 @@ impl Object3d {
         self.data.texture_uv_sets
     }
 
+    /// Sets the per-map texture-coordinate transforms.
+    #[inline]
+    pub fn set_texture_uv_transforms(&mut self, transforms: TextureUvTransforms) {
+        self.data.texture_uv_transforms = transforms;
+    }
+
+    /// Returns the per-map texture-coordinate transforms.
+    #[inline]
+    pub fn texture_uv_transforms(&self) -> &TextureUvTransforms {
+        &self.data.texture_uv_transforms
+    }
+
     /// Sets the height/displacement map used for parallax mapping from a file.
     ///
     /// The map is grayscale (brighter = higher). Parallax shifts the texture
@@ -2269,6 +2381,29 @@ impl Object3d {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uv_transform_scales_then_rotates_then_offsets() {
+        let t = UvTransform::from_offset_rotation_scale(
+            [0.25, 0.5],
+            std::f32::consts::FRAC_PI_2,
+            [2.0, 3.0],
+        );
+        // S: (1, 1) -> (2, 3); R(90°) = [[0, 1], [-1, 0]]: -> (3, -2); T: -> (3.25, -1.5).
+        let [u, v] = t.apply([1.0, 1.0]);
+        assert!((u - 3.25).abs() < 1e-5 && (v + 1.5).abs() < 1e-5, "{u} {v}");
+        assert!(UvTransform::from_offset_rotation_scale([0.0; 2], 0.0, [1.0; 2]).is_identity());
+
+        let transforms = TextureUvTransforms::default()
+            .with_map(TextureUvSets::NORMAL, t)
+            .with_map(TextureUvSets::HEIGHT, t);
+        assert!(!transforms.is_identity());
+        assert_eq!(transforms.map(TextureUvSets::NORMAL), t);
+        assert_eq!(transforms.maps()[2], t);
+        assert!(transforms.map(TextureUvSets::BASE_COLOR).is_identity());
+        assert!(transforms.map(TextureUvSets::HEIGHT).is_identity());
+        assert!(TextureUvTransforms::default().is_identity());
+    }
 
     #[test]
     fn texture_uv_sets_packs_and_unpacks_every_map_slot() {
