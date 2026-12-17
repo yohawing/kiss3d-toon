@@ -17,6 +17,7 @@ pub use self::sprite::{Border, SpriteSheet};
 pub use self::tilemap::Tilemap;
 
 mod animation;
+mod frustum;
 mod object2d;
 mod object3d;
 mod scene_node2d;

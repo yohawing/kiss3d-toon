@@ -7,6 +7,7 @@ use crate::resource::vertex_index::VertexIndex;
 use crate::resource::{
     GpuMesh3d, Material3d, MaterialManager3d, MeshManager3d, RenderContext, Texture, TextureManager,
 };
+use crate::scene::frustum::Frustum;
 use crate::scene::{AlphaMode, AnimationPlayer, Bsdf, InstanceData3d, Object3d};
 use glamx::{Mat3, Mat4, Pose3, Quat, Vec2, Vec3};
 use std::cell::{Ref, RefCell, RefMut};
@@ -22,6 +23,10 @@ pub struct SceneNodeData3d {
     world_scale: Vec3,
     world_transform: Pose3,
     visible: bool,
+    /// World-space AABB `(min, max)` used to frustum-cull this node's object.
+    culling_bounds: Option<(Vec3, Vec3)>,
+    /// Whether the last `prepare` found this node's object outside the view.
+    culled: bool,
     up_to_date: bool,
     children: Vec<SceneNode3d>,
     object: Option<Object3d>,
@@ -129,8 +134,19 @@ impl SceneNodeData3d {
             // Pass 1: Collect all lights and update transforms
             self.do_collect_lights(lights);
 
-            // Pass 2: Prepare all objects with the complete light collection
-            self.do_prepare_objects(pass, camera, lights, viewport_width, viewport_height);
+            // Pass 2: Prepare all objects with the complete light collection.
+            // The frustum is built once per pass; `render` then skips the
+            // objects this marks as culled.
+            let (view, proj) = camera.view_transform_pair(pass);
+            let frustum = Frustum::from_view_projection(view, proj);
+            self.do_prepare_objects(
+                pass,
+                camera,
+                lights,
+                &frustum,
+                viewport_width,
+                viewport_height,
+            );
         }
     }
 
@@ -187,11 +203,17 @@ impl SceneNodeData3d {
         pass: usize,
         camera: &mut dyn Camera3d,
         lights: &LightCollection,
+        frustum: &Frustum,
         viewport_width: u32,
         viewport_height: u32,
     ) {
+        self.culled = match self.culling_bounds {
+            Some((min, max)) => frustum.excludes_aabb(min, max),
+            None => false,
+        };
+
         // Prepare this node's object
-        if let Some(ref mut o) = self.object {
+        if let (false, Some(o)) = (self.culled, self.object.as_mut()) {
             o.prepare(
                 self.world_transform,
                 self.world_scale,
@@ -207,7 +229,14 @@ impl SceneNodeData3d {
         for c in self.children.iter_mut() {
             let mut bc = c.data_mut();
             if bc.visible {
-                bc.do_prepare_objects(pass, camera, lights, viewport_width, viewport_height);
+                bc.do_prepare_objects(
+                    pass,
+                    camera,
+                    lights,
+                    frustum,
+                    viewport_width,
+                    viewport_height,
+                );
             }
         }
     }
@@ -234,7 +263,7 @@ impl SceneNodeData3d {
         render_pass: &mut wgpu::RenderPass<'_>,
         context: &RenderContext,
     ) {
-        if let Some(ref mut o) = self.object {
+        if let (false, Some(o)) = (self.culled, self.object.as_mut()) {
             o.render(
                 self.world_transform,
                 self.world_scale,
@@ -266,7 +295,7 @@ impl SceneNodeData3d {
         render_pass: &mut wgpu::RenderPass<'_>,
         context: &RenderContext,
     ) {
-        if let Some(ref mut o) = self.object {
+        if let (false, Some(o)) = (self.culled, self.object.as_mut()) {
             o.render(
                 self.world_transform,
                 self.world_scale,
@@ -582,6 +611,8 @@ impl SceneNode3d {
             world_transform: local_transform,
             world_scale: local_scale,
             visible: true,
+            culling_bounds: None,
+            culled: false,
             up_to_date: false,
             children: Vec::new(),
             object,
@@ -1945,6 +1976,25 @@ impl SceneNode3d {
     #[inline]
     pub fn set_visible(&mut self, visible: bool) -> Self {
         self.data_mut().visible = visible;
+        self.clone()
+    }
+
+    /// Sets the world-space bounding box `(min, max)` used to frustum-cull this
+    /// node's own object.
+    ///
+    /// Camera passes skip the object when the box lies entirely outside the
+    /// view frustum; shadow passes ignore it, so an off-screen caster keeps its
+    /// shadow. Children are not affected. `None` (the default) never culls. The
+    /// box is not moved with the node: the caller keeps it in world space.
+    #[inline]
+    pub fn set_culling_bounds(&mut self, bounds: Option<(Vec3, Vec3)>) -> Self {
+        {
+            let mut data = self.data_mut();
+            data.culling_bounds = bounds;
+            if bounds.is_none() {
+                data.culled = false;
+            }
+        }
         self.clone()
     }
 
