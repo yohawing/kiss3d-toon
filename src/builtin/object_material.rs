@@ -4,8 +4,8 @@ use crate::light::{LightCollection, LightType, MAX_LIGHTS};
 use crate::post_processing::{OIT_ACCUM_FORMAT, OIT_REVEAL_FORMAT};
 use crate::resource::vertex_index::{VertexIndex, VERTEX_INDEX_FORMAT};
 use crate::resource::{
-    multisample_state, DynamicUniformBuffer, GpuData, GpuMesh3d, Material3d, PipelineCache,
-    RenderContext, Texture,
+    multisample_state, GpuData, GpuMesh3d, Material3d, PipelineCache, RenderContext,
+    SlotUniformBuffer, Texture, UniformSlot,
 };
 use crate::scene::{InstancesBuffer3d, ObjectData3d};
 use bytemuck::{Pod, Zeroable};
@@ -300,8 +300,11 @@ pub struct ObjectMaterialGpuData {
     // pointers below detect when any of the source textures change so it is rebuilt.
     texture_bind_group: Option<wgpu::BindGroup>,
     cached_texture_ptr: usize,
-    /// Offset into the dynamic object uniform buffer, set during prepare() phase.
+    /// Offset of `object_slot` in the object uniform buffer, set during prepare().
     object_uniform_offset: Option<u32>,
+    /// This object's fixed slot in the object uniform buffer, taken on the
+    /// first prepare() and freed when the object goes.
+    object_slot: Option<UniformSlot>,
     cached_normal_map_ptr: usize,
     cached_metallic_roughness_map_ptr: usize,
     cached_ao_map_ptr: usize,
@@ -415,6 +418,7 @@ impl ObjectMaterialGpuData {
             texture_bind_group: None,
             cached_texture_ptr: 0,
             object_uniform_offset: None,
+            object_slot: None,
             // Material-texture caching (albedo + PBR maps)
             cached_normal_map_ptr: 0,
             cached_metallic_roughness_map_ptr: 0,
@@ -569,10 +573,14 @@ pub struct ObjectMaterial {
     /// Shared frame uniform buffer (view, projection, light)
     frame_uniform_buffer: wgpu::Buffer,
     /// Group-0 (view) bind group: frame uniforms + IBL + the shadow bindings
-    /// (10-14). Built lazily per pass by `ensure_frame_shadow_group` from the frame
+    /// (10-14). Built lazily by `ensure_frame_shadow_group` from the frame
     /// resources and the pass's shadow resources (or the neutral dummies), and reset
-    /// to `None` whenever those inputs change (frame resources or a new pass).
+    /// to `None` whenever a frame resource changes. It is kept across frames so
+    /// recorded render bundles stay valid.
     frame_shadow_group: Option<wgpu::BindGroup>,
+    /// The shadow resources `frame_shadow_group` was built with (`None` = the
+    /// neutral dummies); a pass with other ones rebuilds the group.
+    frame_shadow_source: Option<crate::resource::ShadowResources>,
     /// Frame bind group layout, kept so the group can be rebuilt when the IBL
     /// environment, SSAO texture, or shadow resources change.
     frame_bind_group_layout: wgpu::BindGroupLayout,
@@ -641,7 +649,11 @@ pub struct ObjectMaterial {
     /// World-space clip plane (a,b,c,d), set during reflector capture; all-zero off.
     clip_plane: Cell<[f32; 4]>,
     /// Dynamic buffer for object uniforms
-    object_uniform_buffer: DynamicUniformBuffer<ObjectUniforms>,
+    object_uniform_buffer: SlotUniformBuffer<ObjectUniforms>,
+    /// Instance position, color and deformation buffers of one untransformed
+    /// white instance, shared by every object that keeps the default instances
+    /// (instead of each uploading its own three).
+    default_instances: [wgpu::Buffer; 3],
     /// Bind group for object uniforms (recreated when buffer grows)
     object_bind_group: Option<wgpu::BindGroup>,
     /// Capacity when bind group was last created (to detect regrowth)
@@ -2063,7 +2075,7 @@ impl ObjectMaterial {
 
         // Dynamic buffer for object uniforms
         let object_uniform_buffer =
-            DynamicUniformBuffer::<ObjectUniforms>::new("dynamic_object_uniform_buffer");
+            SlotUniformBuffer::<ObjectUniforms>::new("object_uniform_slots");
 
         // Create initial object bind group
         let object_bind_group = ctxt.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -2219,6 +2231,7 @@ impl ObjectMaterial {
             points_model_bind_group_layout,
             frame_uniform_buffer,
             frame_shadow_group: None,
+            frame_shadow_source: None,
             frame_bind_group_layout,
             clustered,
             clustered_lights_buf,
@@ -2254,6 +2267,26 @@ impl ObjectMaterial {
             probe_count: Cell::new(0),
             clip_plane: Cell::new([0.0; 4]),
             object_uniform_buffer,
+            default_instances: {
+                let vertex = wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST;
+                [
+                    ctxt.create_buffer_init(
+                        Some("default_instance_positions"),
+                        bytemuck::cast_slice(&[Vec3::ZERO]),
+                        vertex,
+                    ),
+                    ctxt.create_buffer_init(
+                        Some("default_instance_colors"),
+                        bytemuck::cast_slice(&[[1.0f32; 4]]),
+                        vertex,
+                    ),
+                    ctxt.create_buffer_init(
+                        Some("default_instance_deformations"),
+                        bytemuck::cast_slice(&[Vec3::X, Vec3::Y, Vec3::Z]),
+                        vertex,
+                    ),
+                ]
+            },
             object_bind_group: Some(object_bind_group),
             object_bind_group_capacity,
             frame_counter: Cell::new(0),
@@ -2493,9 +2526,25 @@ impl ObjectMaterial {
     /// resources when a pass has no shadow mapper. Cached until invalidated by
     /// [`rebuild_frame_bind_group`] or a new pass (`begin_frame`).
     fn ensure_frame_shadow_group(&mut self, shadow: Option<&crate::resource::ShadowResources>) {
-        if self.frame_shadow_group.is_some() {
+        fn same(
+            a: &crate::resource::ShadowResources,
+            b: &crate::resource::ShadowResources,
+        ) -> bool {
+            a.atlas == b.atlas
+                && a.compare_sampler == b.compare_sampler
+                && a.uniform == b.uniform
+                && a.transmittance == b.transmittance
+                && a.transmittance_sampler == b.transmittance_sampler
+        }
+        let same_source = match (shadow, &self.frame_shadow_source) {
+            (Some(a), Some(b)) => same(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if self.frame_shadow_group.is_some() && same_source {
             return;
         }
+        self.frame_shadow_source = shadow.cloned();
         let ctxt = Context::get();
         let group = {
             let d = &self.default_shadow_resources;
@@ -2669,19 +2718,15 @@ impl ObjectMaterial {
 
     /// Signals the start of a new frame.
     ///
-    /// This clears the dynamic object uniform buffer and resets the frame counter.
+    /// This resets the frame counter (object uniforms keep their slots).
     /// Should be called before rendering any objects for a new frame.
     pub fn begin_frame(&mut self) {
         self.frame_counter
             .set(self.frame_counter.get().wrapping_add(1));
-        self.object_uniform_buffer.clear();
-        // The group-0 (view+shadow) group is rebuilt with this pass's shadow.
-        self.frame_shadow_group = None;
     }
 
-    /// Flushes the accumulated object uniforms to the GPU.
+    /// Flushes the changed object uniform slots to the GPU.
     ///
-    /// This performs a single `write_buffer` call with all accumulated object data.
     /// Should be called after all objects have been processed for the frame.
     pub fn flush(&mut self) {
         let ctxt = Context::get();
@@ -2715,9 +2760,6 @@ impl Material3d for ObjectMaterial {
     fn begin_frame(&mut self) {
         self.frame_counter
             .set(self.frame_counter.get().wrapping_add(1));
-        self.object_uniform_buffer.clear();
-        // The group-0 (view+shadow) group is rebuilt with this pass's shadow.
-        self.frame_shadow_group = None;
     }
 
     fn prepare(
@@ -3001,8 +3043,17 @@ impl Material3d for ObjectMaterial {
             },
         };
 
-        // Push to dynamic buffer and store offset in gpu_data
-        let object_offset = self.object_uniform_buffer.push(&object_uniforms);
+        // Write to this object's slot (sent to the GPU only when changed) and
+        // store its offset in gpu_data.
+        if !gpu_data
+            .object_slot
+            .as_ref()
+            .is_some_and(|slot| self.object_uniform_buffer.owns(slot))
+        {
+            gpu_data.object_slot = Some(self.object_uniform_buffer.alloc());
+        }
+        let slot = gpu_data.object_slot.as_ref().unwrap();
+        let object_offset = self.object_uniform_buffer.write(slot, &object_uniforms);
         gpu_data.object_uniform_offset = Some(object_offset);
 
         // Prepare wireframe model uniforms if needed (view uniforms are shared)
@@ -3082,14 +3133,21 @@ impl Material3d for ObjectMaterial {
                 self.ibl_intensity.set(e.intensity);
                 self.ibl_rotation.set(e.rotation);
                 self.ibl_sh.set(e.diffuse_sh);
-                // Always rebind: the env map is recreated when the skybox is (re)loaded,
-                // and a fresh `TextureView` can reuse a just-freed address, so pointer
-                // identity can't reliably detect the change (stale-view-after-realloc
-                // trap — same as SSAO / probes / the transmission background).
-                self.cur_ibl_view = e.view.clone();
-                self.cur_ibl_sampler = e.sampler.clone();
-                self.ibl_bound_ptr = 1;
-                self.rebuild_frame_bind_group();
+                // Rebind when the handle differs: the env map is recreated when the
+                // skybox is (re)loaded. Handles compare by identity, and
+                // `cur_ibl_view` keeps the bound one alive, so its identity can't be
+                // reused by a new view (no stale-view-after-realloc trap) — same as
+                // SSAO / probes / the transmission background. Keeping the group
+                // when nothing changed keeps recorded render bundles valid.
+                if self.ibl_bound_ptr != 1
+                    || self.cur_ibl_view != *e.view
+                    || self.cur_ibl_sampler != *e.sampler
+                {
+                    self.cur_ibl_view = e.view.clone();
+                    self.cur_ibl_sampler = e.sampler.clone();
+                    self.ibl_bound_ptr = 1;
+                    self.rebuild_frame_bind_group();
+                }
             }
             None => {
                 self.ibl_has.set(false);
@@ -3122,12 +3180,14 @@ impl Material3d for ObjectMaterial {
                 }
                 self.probe_records.set(records);
                 self.probe_count.set(n as u32);
-                // Always rebind: the probe array view can be recreated (re-registration
-                // / runtime capture) and reuse a just-freed address, so pointer identity
-                // can't reliably detect the change (stale-view-after-realloc trap).
-                self.cur_probe_view = p.array_view.clone();
-                self.probe_bound_ptr = 1;
-                self.rebuild_frame_bind_group();
+                // Rebind when the handle differs: the probe array view can be
+                // recreated (re-registration / runtime capture); the held clone keeps
+                // identity comparison reliable (see `set_environment_lighting`).
+                if self.probe_bound_ptr != 1 || self.cur_probe_view != *p.array_view {
+                    self.cur_probe_view = p.array_view.clone();
+                    self.probe_bound_ptr = 1;
+                    self.rebuild_frame_bind_group();
+                }
             }
             _ => {
                 self.probe_count.set(0);
@@ -3150,15 +3210,16 @@ impl Material3d for ObjectMaterial {
 
     fn set_ssao(&mut self, ao: Option<&wgpu::TextureView>) {
         match ao {
-            // Always rebind: the SSAO texture is recreated on every window resize, and
-            // a fresh `TextureView` can reuse a just-freed address, so pointer identity
-            // can't reliably detect the change (would leave a stale/freed view bound —
-            // the same "frozen after resize" trap as the transmission background).
+            // Rebind when the handle differs: the SSAO texture is recreated on every
+            // window resize; the held clone keeps identity comparison reliable (see
+            // `set_environment_lighting`).
             Some(view) => {
                 self.ssao_has.set(true);
-                self.cur_ao_view = view.clone();
-                self.ao_bound_ptr = 1;
-                self.rebuild_frame_bind_group();
+                if self.ao_bound_ptr != 1 || self.cur_ao_view != *view {
+                    self.cur_ao_view = view.clone();
+                    self.ao_bound_ptr = 1;
+                    self.rebuild_frame_bind_group();
+                }
             }
             None => {
                 self.ssao_has.set(false);
@@ -3176,16 +3237,16 @@ impl Material3d for ObjectMaterial {
     /// back to the 1x1 placeholder. Mirrors [`Self::set_ssao`].
     fn set_transmission_background(&mut self, bg: Option<&wgpu::TextureView>) {
         match bg {
-            // Always rebind when a background is supplied: the snapshot texture is
-            // rebuilt on every resize, and a fresh `TextureView` can reuse a just-freed
-            // pointer, so pointer identity can't reliably detect the change. Skipping
-            // the rebuild would leave the bind group referencing a stale/freed view
-            // (the "frozen glass after resizing" bug). The cost is one bind-group
-            // rebuild per frame, only while refractive surfaces are present.
+            // Rebind when the handle differs: the snapshot texture is rebuilt on
+            // every resize; the held clone keeps identity comparison reliable (see
+            // `set_environment_lighting`), so a resize still rebinds (no "frozen
+            // glass after resizing").
             Some(view) => {
-                self.cur_bg_view = view.clone();
-                self.bg_bound_ptr = 1;
-                self.rebuild_frame_bind_group();
+                if self.bg_bound_ptr != 1 || self.cur_bg_view != *view {
+                    self.cur_bg_view = view.clone();
+                    self.bg_bound_ptr = 1;
+                    self.rebuild_frame_bind_group();
+                }
             }
             None => {
                 if self.bg_bound_ptr != 0 {
@@ -3294,6 +3355,12 @@ impl Material3d for ObjectMaterial {
             return;
         }
 
+        // Build the group-0 (view + shadow) bind group for this pass BEFORE taking
+        // any immutable borrow of `self` below (it needs `&mut`).
+        if render_surface {
+            self.ensure_frame_shadow_group(context.shadow.as_ref());
+        }
+
         // Downcast gpu_data to our specific type
         let gpu_data = gpu_data
             .as_any_mut()
@@ -3305,11 +3372,18 @@ impl Material3d for ObjectMaterial {
             .object_uniform_offset
             .expect("prepare() must be called before render()");
 
-        // Load instance data directly to GPU without conversion
+        // Load instance data directly to GPU without conversion; the default
+        // single instance binds the shared buffers instead.
         let num_instances = instances.len();
-        instances.positions.load_to_gpu();
-        instances.colors.load_to_gpu();
-        instances.deformations.load_to_gpu();
+        let default_instances = num_instances == 1
+            && instances.positions.data().as_deref() == Some(&[Vec3::ZERO][..])
+            && instances.colors.data().as_deref() == Some(&[[1.0f32; 4]][..])
+            && instances.deformations.data().as_deref() == Some(&[Vec3::X, Vec3::Y, Vec3::Z][..]);
+        if !default_instances {
+            instances.positions.load_to_gpu();
+            instances.colors.load_to_gpu();
+            instances.deformations.load_to_gpu();
+        }
 
         // Ensure mesh buffers are on GPU. The wireframe reads endpoint positions
         // from the coords buffer as a storage buffer.
@@ -3368,17 +3442,21 @@ impl Material3d for ObjectMaterial {
         };
 
         // Get instance buffers
-        let inst_positions_buf = match instances.positions.buffer() {
-            Some(b) => b,
-            None => return,
-        };
-        let inst_colors_buf = match instances.colors.buffer() {
-            Some(b) => b,
-            None => return,
-        };
-        let inst_deformations_buf = match instances.deformations.buffer() {
-            Some(b) => b,
-            None => return,
+        let [inst_positions_buf, inst_colors_buf, inst_deformations_buf] = if default_instances {
+            [
+                &self.default_instances[0],
+                &self.default_instances[1],
+                &self.default_instances[2],
+            ]
+        } else {
+            let (Some(p), Some(c), Some(d)) = (
+                instances.positions.buffer(),
+                instances.colors.buffer(),
+                instances.deformations.buffer(),
+            ) else {
+                return;
+            };
+            [p, c, d]
         };
 
         // Cache the combined material-texture bind group (albedo + PBR maps),
@@ -3462,10 +3540,8 @@ impl Material3d for ObjectMaterial {
 
             // Shadows are active this frame iff the window supplied real shadow
             // resources (else the neutral dummies are used and the `shadows` feature
-            // strips out). Build the group-0 (view + shadow) bind group for this pass
-            // BEFORE taking any immutable borrow of `self` below (it needs `&mut`).
+            // strips out). The group-0 (view + shadow) bind group was built above.
             let shadows_active = context.shadow.is_some();
-            self.ensure_frame_shadow_group(context.shadow.as_ref());
 
             // Select the specialized pipeline: which entry/targets (opaque vs. OIT vs.
             // prepass, cull vs. no-cull) and which WESL feature variant.

@@ -206,3 +206,176 @@ impl<T: Pod> DynamicUniformBuffer<T> {
         self.capacity
     }
 }
+
+/// A uniform buffer whose entries live in fixed slots that persist across frames.
+///
+/// Unlike [`DynamicUniformBuffer`], which is refilled from offset 0 every frame,
+/// each user holds a [`UniformSlot`] for as long as it lives, so its dynamic
+/// offset never changes (a prerecorded render bundle can keep it). A CPU mirror
+/// of the whole buffer detects unchanged writes: only slots whose bytes changed
+/// are sent to the GPU, so a still frame uploads nothing.
+pub struct SlotUniformBuffer<T: Pod> {
+    /// CPU copy of every slot, equal to the GPU contents after each `flush`.
+    mirror: Vec<u8>,
+    buffer: wgpu::Buffer,
+    /// GPU buffer size in bytes.
+    capacity: u64,
+    aligned_size: u64,
+    /// Slots handed out so far (free ones included).
+    allocated: u32,
+    /// Slots returned by dropped [`UniformSlot`]s, shared with them.
+    free: std::rc::Rc<std::cell::RefCell<Vec<u32>>>,
+    /// Slots written with new bytes since the last flush (may repeat).
+    dirty: Vec<u32>,
+    label: &'static str,
+    _marker: std::marker::PhantomData<T>,
+}
+
+/// A slot of a [`SlotUniformBuffer`]; dropping it frees the slot.
+pub struct UniformSlot {
+    index: u32,
+    free: std::rc::Weak<std::cell::RefCell<Vec<u32>>>,
+}
+
+impl Drop for UniformSlot {
+    fn drop(&mut self) {
+        if let Some(free) = self.free.upgrade() {
+            free.borrow_mut().push(self.index);
+        }
+    }
+}
+
+impl<T: Pod> SlotUniformBuffer<T> {
+    /// Creates an empty slot buffer with room for 256 slots.
+    pub fn new(label: &'static str) -> Self {
+        let ctxt = Context::get();
+        let alignment = ctxt.device.limits().min_uniform_buffer_offset_alignment as u64;
+        let aligned_size = (mem::size_of::<T>() as u64).div_ceil(alignment) * alignment;
+        let capacity = aligned_size * 256;
+        let buffer = ctxt.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: capacity,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        Self {
+            mirror: Vec::new(),
+            buffer,
+            capacity,
+            aligned_size,
+            allocated: 0,
+            free: Default::default(),
+            dirty: Vec::new(),
+            label,
+            _marker: std::marker::PhantomData,
+        }
+    }
+
+    /// Hands out a free slot. Its contents are whatever was last written to it.
+    pub fn alloc(&mut self) -> UniformSlot {
+        let reused = self.free.borrow_mut().pop();
+        let index = reused.unwrap_or_else(|| {
+            self.allocated += 1;
+            self.mirror
+                .resize(self.allocated as usize * self.aligned_size as usize, 0);
+            self.allocated - 1
+        });
+        UniformSlot {
+            index,
+            free: std::rc::Rc::downgrade(&self.free),
+        }
+    }
+
+    /// Whether `slot` was handed out by this buffer.
+    pub fn owns(&self, slot: &UniformSlot) -> bool {
+        std::rc::Weak::ptr_eq(&slot.free, &std::rc::Rc::downgrade(&self.free))
+    }
+
+    /// Byte offset of `slot`, for `set_bind_group`'s dynamic offset.
+    #[inline]
+    pub fn offset(&self, slot: &UniformSlot) -> u32 {
+        (slot.index as u64 * self.aligned_size) as u32
+    }
+
+    /// Stores `value` in `slot` and returns the slot's byte offset. The bytes
+    /// reach the GPU on the next `flush`, only when they changed.
+    pub fn write(&mut self, slot: &UniformSlot, value: &T) -> u32 {
+        let offset = self.offset(slot);
+        let bytes = bytemuck::bytes_of(value);
+        let start = offset as usize;
+        let stored = &mut self.mirror[start..start + bytes.len()];
+        if stored != bytes {
+            stored.copy_from_slice(bytes);
+            self.dirty.push(slot.index);
+        }
+        offset
+    }
+
+    /// Sends the changed slots to the GPU. Returns true when the buffer was
+    /// reallocated (bind groups referencing it must be recreated).
+    pub fn flush(&mut self) -> bool {
+        let ctxt = Context::get();
+        let required = self.mirror.len() as u64;
+        if required > self.capacity {
+            let mut capacity = self.capacity;
+            while capacity < required {
+                capacity *= 2;
+            }
+            self.buffer = ctxt.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(self.label),
+                size: capacity,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.capacity = capacity;
+            self.dirty.clear();
+            ctxt.write_buffer(&self.buffer, 0, &self.mirror);
+            return true;
+        }
+        if self.dirty.is_empty() {
+            return false;
+        }
+        self.dirty.sort_unstable();
+        self.dirty.dedup();
+        // Runs of slots closer than this gap are sent as one write: a write has a
+        // fixed cost of its own, and too many runs fall back to one span.
+        const GAP: u32 = 8;
+        const MAX_RUNS: usize = 64;
+        let mut runs: Vec<(u32, u32)> = Vec::new();
+        for &slot in &self.dirty {
+            match runs.last_mut() {
+                Some((_, end)) if slot <= *end + GAP => *end = slot,
+                _ => runs.push((slot, slot)),
+            }
+        }
+        if runs.len() > MAX_RUNS {
+            runs = vec![(runs[0].0, runs.last().unwrap().1)];
+        }
+        let size = self.aligned_size as usize;
+        for (first, last) in runs {
+            let start = first as usize * size;
+            let end = (last as usize + 1) * size;
+            ctxt.write_buffer(&self.buffer, start as u64, &self.mirror[start..end]);
+        }
+        self.dirty.clear();
+        false
+    }
+
+    /// Size of each slot in bytes (the uniform offset alignment applied).
+    #[inline]
+    pub fn aligned_size(&self) -> u64 {
+        self.aligned_size
+    }
+
+    /// The GPU buffer.
+    #[inline]
+    pub fn buffer(&self) -> &wgpu::Buffer {
+        &self.buffer
+    }
+
+    /// GPU buffer size in bytes.
+    #[inline]
+    pub fn capacity(&self) -> u64 {
+        self.capacity
+    }
+}

@@ -1,6 +1,6 @@
 //! GPU resource managers
 
-pub use crate::resource::dynamic_buffer::DynamicUniformBuffer;
+pub use crate::resource::dynamic_buffer::{DynamicUniformBuffer, SlotUniformBuffer, UniformSlot};
 pub use crate::resource::framebuffer_manager::{
     FramebufferManager, OffscreenBuffers, RenderTarget,
 };
