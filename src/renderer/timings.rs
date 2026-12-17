@@ -48,6 +48,9 @@ pub struct RenderTimings {
     pub frame_wall: Duration,
     /// Total CPU wall-clock time of the whole `render_*` / `raytrace_3d` call.
     pub total: Duration,
+    /// CPU wall-clock time spent finishing the frame's main command encoder
+    /// (wgpu validates and encodes the recorded passes here).
+    pub cpu_finish: Duration,
     /// CPU wall-clock time spent in the queue `submit` call.
     pub cpu_submit: Duration,
     /// CPU wall-clock time spent in the `present` call.
@@ -84,6 +87,7 @@ impl fmt::Display for RenderTimings {
             write!(f, "{}", self.renderer)?;
         }
         write!(f, "\n  cpu render   {:>8.3} ms", ms(self.total))?;
+        write!(f, "\n  cpu finish   {:>8.3} ms", ms(self.cpu_finish))?;
         write!(f, "\n  cpu submit   {:>8.3} ms", ms(self.cpu_submit))?;
         write!(f, "\n  cpu present  {:>8.3} ms", ms(self.cpu_present))?;
         match &self.gpu_steps {

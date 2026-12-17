@@ -1428,7 +1428,8 @@ impl Window {
 
         // Submit the main command buffer (CPU-timed) and kick off the async
         // timestamp readback.
-        let (_, cpu_submit) = CpuTimer::time(|| ctxt.submit(std::iter::once(encoder.finish())));
+        let (command_buffer, cpu_finish) = CpuTimer::time(|| encoder.finish());
+        let (_, cpu_submit) = CpuTimer::time(|| ctxt.submit(std::iter::once(command_buffer)));
         self.gpu_timer.after_submit();
 
         // Render egui if enabled (uses its own command encoder and submits it)
@@ -1487,6 +1488,7 @@ impl Window {
             renderer: "Rasterizer",
             frame_wall,
             total: cpu.elapsed(),
+            cpu_finish,
             cpu_submit,
             cpu_present,
             gpu_steps: self.gpu_timer.last(),
@@ -1698,7 +1700,8 @@ impl Window {
         // Resolve GPU timestamps before submit, then submit (CPU-timed) and kick
         // off the async readback.
         self.gpu_timer.resolve(&mut encoder);
-        let (_, cpu_submit) = CpuTimer::time(|| ctxt.submit(std::iter::once(encoder.finish())));
+        let (command_buffer, cpu_finish) = CpuTimer::time(|| encoder.finish());
+        let (_, cpu_submit) = CpuTimer::time(|| ctxt.submit(std::iter::once(command_buffer)));
         self.gpu_timer.after_submit();
 
         // Render egui on top of the path-traced image (uses its own encoder).
@@ -1739,6 +1742,7 @@ impl Window {
             renderer: "Path tracer",
             frame_wall,
             total: cpu.elapsed(),
+            cpu_finish,
             cpu_submit,
             cpu_present,
             gpu_steps: self.gpu_timer.last(),
