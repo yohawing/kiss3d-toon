@@ -1,11 +1,13 @@
 use crate::camera::Camera3d;
 use crate::color::Color;
+use crate::context::Context;
 use crate::light::{CollectedLight, Light, LightCollection, LightType};
 use crate::procedural;
 use crate::procedural::{IndexBuffer, RenderMesh};
 use crate::resource::vertex_index::VertexIndex;
 use crate::resource::{
-    GpuMesh3d, Material3d, MaterialManager3d, MeshManager3d, RenderContext, Texture, TextureManager,
+    BundleDraw, BundledDraw, GpuMesh3d, Material3d, MaterialManager3d, MeshManager3d,
+    RenderContext, RenderPhase, Texture, TextureManager,
 };
 use crate::scene::frustum::Frustum;
 use crate::scene::{AlphaMode, AnimationPlayer, Bsdf, InstanceData3d, Object3d};
@@ -27,11 +29,97 @@ pub struct SceneNodeData3d {
     culling_bounds: Option<(Vec3, Vec3)>,
     /// Whether the last `prepare` found this node's object outside the view.
     culled: bool,
+    /// Set on a render-bundle node (see [`SceneNode3d::set_render_bundle`]): the
+    /// bundles recorded for its subtree.
+    render_bundle: Option<RenderBundleCache>,
     up_to_date: bool,
     children: Vec<SceneNode3d>,
     object: Option<Object3d>,
     light: Option<Light>,
     parent: Option<Weak<RefCell<SceneNodeData3d>>>,
+}
+
+/// The opaque-pass render bundles of a render-bundle node, one per target
+/// (format, sample count, culling override), each with the draws it encodes.
+#[derive(Default)]
+struct RenderBundleCache {
+    recorded: Vec<RecordedBundle>,
+}
+
+struct RecordedBundle {
+    format: wgpu::TextureFormat,
+    sample_count: u32,
+    force_no_cull: bool,
+    draws: Vec<BundledDraw>,
+    bundle: wgpu::RenderBundle,
+}
+
+/// Targets a node keeps bundles for at once (main view, mirror views, ...).
+const MAX_RECORDED_BUNDLES: usize = 4;
+
+impl RenderBundleCache {
+    /// Executes the bundle of `draws` for this pass's target, recording it
+    /// again when the draws differ from those it encodes.
+    fn execute(
+        &mut self,
+        draws: Vec<BundledDraw>,
+        render_pass: &mut wgpu::RenderPass<'_>,
+        context: &RenderContext,
+    ) {
+        let sample_count = context.sample_count.max(1);
+        let same_target = |r: &RecordedBundle| {
+            r.format == context.surface_format
+                && r.sample_count == sample_count
+                && r.force_no_cull == context.force_no_cull
+        };
+        let index = match self.recorded.iter().position(same_target) {
+            Some(i) if self.recorded[i].draws == draws => i,
+            found => {
+                if let Some(i) = found {
+                    self.recorded.swap_remove(i);
+                }
+                if draws.is_empty() {
+                    return;
+                }
+                let ctxt = Context::get();
+                let mut encoder = ctxt.device.create_render_bundle_encoder(
+                    &wgpu::RenderBundleEncoderDescriptor {
+                        label: Some("scene_node_render_bundle"),
+                        color_formats: &[Some(context.surface_format)],
+                        depth_stencil: Some(wgpu::RenderBundleDepthStencil {
+                            format: Context::depth_format(),
+                            depth_read_only: false,
+                            stencil_read_only: true,
+                        }),
+                        sample_count,
+                        multiview: None,
+                    },
+                );
+                for draw in &draws {
+                    draw.encode_bundle(&mut encoder);
+                }
+                let bundle = encoder.finish(&wgpu::RenderBundleDescriptor {
+                    label: Some("scene_node_render_bundle"),
+                });
+                if self.recorded.len() >= MAX_RECORDED_BUNDLES {
+                    self.recorded.remove(0);
+                }
+                self.recorded.push(RecordedBundle {
+                    format: context.surface_format,
+                    sample_count,
+                    force_no_cull: context.force_no_cull,
+                    draws,
+                    bundle,
+                });
+                self.recorded.len() - 1
+            }
+        };
+        let recorded = &self.recorded[index];
+        render_pass.execute_bundles(std::iter::once(&recorded.bundle));
+        for _ in &recorded.draws {
+            Context::count_draw_call();
+        }
+    }
 }
 
 /// A node of the scene graph.
@@ -211,6 +299,12 @@ impl SceneNodeData3d {
             Some((min, max)) => frustum.excludes_aabb(min, max),
             None => false,
         };
+        // A render-bundle node's box covers its subtree: culled, none of it is
+        // prepared or drawn.
+        if self.culled && self.render_bundle.is_some() {
+            self.cull_subtree();
+            return;
+        }
 
         // Prepare this node's object
         if let (false, Some(o)) = (self.culled, self.object.as_mut()) {
@@ -255,6 +349,48 @@ impl SceneNodeData3d {
         }
     }
 
+    /// Marks every node below this one culled.
+    fn cull_subtree(&mut self) {
+        for c in self.children.iter_mut() {
+            let mut bc = c.data_mut();
+            bc.culled = true;
+            bc.cull_subtree();
+        }
+    }
+
+    /// Resolves the opaque draws of this subtree for a render bundle, in the
+    /// order `do_render` encodes them. False when an object can't be bundled.
+    fn collect_bundle_draws(
+        &mut self,
+        pass: usize,
+        camera: &mut dyn Camera3d,
+        lights: &LightCollection,
+        context: &RenderContext,
+        draws: &mut Vec<BundledDraw>,
+    ) -> bool {
+        if let (false, Some(o)) = (self.culled, self.object.as_mut()) {
+            match o.bundle_draw(
+                self.world_transform,
+                self.world_scale,
+                pass,
+                camera,
+                lights,
+                context,
+            ) {
+                BundleDraw::Skip => {}
+                BundleDraw::Draw(draw) => draws.push(draw),
+                BundleDraw::Unsupported => return false,
+            }
+        }
+        for c in self.children.iter_mut() {
+            let mut bc = c.data_mut();
+            if bc.visible && !bc.collect_bundle_draws(pass, camera, lights, context, draws) {
+                return false;
+            }
+        }
+        true
+    }
+
     fn do_render(
         &mut self,
         pass: usize,
@@ -263,6 +399,22 @@ impl SceneNodeData3d {
         render_pass: &mut wgpu::RenderPass<'_>,
         context: &RenderContext,
     ) {
+        if self.render_bundle.is_some() {
+            if self.culled {
+                return;
+            }
+            if context.phase == RenderPhase::Opaque {
+                let mut draws = Vec::new();
+                if self.collect_bundle_draws(pass, camera, lights, context, &mut draws) {
+                    self.render_bundle
+                        .as_mut()
+                        .unwrap()
+                        .execute(draws, render_pass, context);
+                    return;
+                }
+            }
+        }
+
         if let (false, Some(o)) = (self.culled, self.object.as_mut()) {
             o.render(
                 self.world_transform,
@@ -648,6 +800,7 @@ impl SceneNode3d {
             visible: true,
             culling_bounds: None,
             culled: false,
+            render_bundle: None,
             up_to_date: false,
             children: Vec::new(),
             object,
@@ -2014,13 +2167,40 @@ impl SceneNode3d {
         self.clone()
     }
 
+    /// Makes this node draw its subtree's opaque surfaces through a render
+    /// bundle, or back to direct draws.
+    ///
+    /// In the opaque pass the node resolves each object's draw
+    /// ([`Material3d::bundle_draw`]); when every object can be bundled, the draws
+    /// are recorded once into a `wgpu::RenderBundle` and the bundle is executed
+    /// every frame for as long as the draws stay the same (same pipelines, bind
+    /// groups, uniform offsets, buffers and counts — moving an object only
+    /// rewrites its uniforms), which saves wgpu most of the per-draw CPU work.
+    /// Otherwise (an object has overlays, or its material doesn't support
+    /// bundles) the subtree is drawn directly. Other passes draw directly.
+    ///
+    /// The node's culling bounds ([`set_culling_bounds`](Self::set_culling_bounds))
+    /// cover its whole subtree; leave the descendants' own bounds unset so the
+    /// recorded draws don't change with the view.
+    pub fn set_render_bundle(&mut self, on: bool) -> Self {
+        {
+            let mut data = self.data_mut();
+            if on != data.render_bundle.is_some() {
+                data.render_bundle = on.then(RenderBundleCache::default);
+            }
+        }
+        self.clone()
+    }
+
     /// Sets the world-space bounding box `(min, max)` used to frustum-cull this
     /// node's own object.
     ///
     /// Camera passes skip the object when the box lies entirely outside the
     /// view frustum; shadow passes ignore it, so an off-screen caster keeps its
-    /// shadow. Children are not affected. `None` (the default) never culls. The
-    /// box is not moved with the node: the caller keeps it in world space.
+    /// shadow. Children are not affected, except under a render-bundle node
+    /// ([`set_render_bundle`](Self::set_render_bundle)), whose box covers its
+    /// whole subtree. `None` (the default) never culls. The box is not moved
+    /// with the node: the caller keeps it in world space.
     #[inline]
     pub fn set_culling_bounds(&mut self, bounds: Option<(Vec3, Vec3)>) -> Self {
         {

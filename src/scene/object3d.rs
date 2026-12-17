@@ -6,8 +6,8 @@ use crate::context::Context;
 use crate::light::LightCollection;
 use crate::resource::vertex_index::{VertexIndex, VERTEX_INDEX_FORMAT};
 use crate::resource::{
-    AllocationType, BufferType, GPUVec, GpuData, GpuMesh3d, Material3d, RenderContext, RenderPhase,
-    Texture, TextureManager,
+    AllocationType, BufferType, BundleDraw, GPUVec, GpuData, GpuMesh3d, Material3d, RenderContext,
+    RenderPhase, Texture, TextureManager,
 };
 use crate::scene::SceneNodeData3d;
 use glamx::{Mat3, Mat4, Pose3, Vec2, Vec3};
@@ -1442,6 +1442,41 @@ impl Object3d {
             render_pass,
             context,
         );
+    }
+
+    /// Resolves this object's draw for a render bundle (see
+    /// [`Material3d::bundle_draw`]), with the checks [`render`](Self::render)
+    /// makes first.
+    #[doc(hidden)]
+    pub fn bundle_draw(
+        &mut self,
+        transform: Pose3,
+        scale: Vec3,
+        pass: usize,
+        camera: &mut dyn Camera3d,
+        lights: &LightCollection,
+        context: &RenderContext,
+    ) -> BundleDraw {
+        if context.phase == RenderPhase::Transparent
+            && !self.data.material.borrow().renders_in_transparent_phase()
+        {
+            return BundleDraw::Skip;
+        }
+        if self.data.render_layers & context.render_layers == 0 {
+            return BundleDraw::Skip;
+        }
+        self.data.material.borrow_mut().bundle_draw(
+            pass,
+            transform,
+            scale,
+            camera,
+            lights,
+            &self.data,
+            &mut self.mesh.borrow_mut(),
+            &mut self.instances.borrow_mut(),
+            &mut *self.gpu_data,
+            context,
+        )
     }
 
     /// Whether this object contributes surface geometry to the shadow pre-pass.

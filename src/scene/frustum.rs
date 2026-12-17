@@ -200,6 +200,71 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a GPU; renders headless frames"]
+    fn render_bundle_node_draws_like_direct_draws() {
+        use crate::camera::OrbitCamera3d;
+        use crate::color::Color;
+        use crate::scene::SceneNode3d;
+        use crate::window::Window;
+
+        let mut window =
+            pollster::block_on(Window::new_headless_with_setup(64, 64, Default::default()));
+        let mut camera = OrbitCamera3d::new(Vec3::new(0.0, 0.0, 8.0), Vec3::ZERO);
+        let mut scene = SceneNode3d::empty();
+        let mut group = scene.add_group();
+        let mut cubes: Vec<SceneNode3d> = (0..6)
+            .map(|i| {
+                let mut cube = group.add_cube(1.0, 1.0, 1.0);
+                cube.set_position(Vec3::new(i as f32 - 2.5, (i % 2) as f32 - 0.5, 0.0));
+                cube.set_color(Color::new(
+                    0.2 + 0.1 * i as f32,
+                    0.8 - 0.1 * i as f32,
+                    0.5,
+                    1.0,
+                ));
+                cube
+            })
+            .collect();
+
+        type Frame = (u32, Vec<u8>);
+        fn frame(w: &mut Window, scene: &mut SceneNode3d, camera: &mut OrbitCamera3d) -> Frame {
+            // Two frames so the camera has picked up the viewport size; the
+            // second one replays the bundle the first recorded.
+            pollster::block_on(w.render_3d(scene, camera));
+            pollster::block_on(w.render_3d(scene, camera));
+            (w.last_frame_draw_calls(), w.snap_image().into_raw())
+        }
+        fn on_off(
+            w: &mut Window,
+            scene: &mut SceneNode3d,
+            group: &mut SceneNode3d,
+            camera: &mut OrbitCamera3d,
+        ) -> (Frame, Frame) {
+            group.set_render_bundle(true);
+            let on = frame(w, scene, camera);
+            group.set_render_bundle(false);
+            (on, frame(w, scene, camera))
+        }
+        let ((on_draws, on), (off_draws, off)) =
+            on_off(&mut window, &mut scene, &mut group, &mut camera);
+        assert!(off_draws >= 6, "{}", off_draws);
+        assert_eq!(on_draws, off_draws);
+        assert_eq!(on, off);
+        // Moving and recoloring an object rewrites its uniforms only.
+        group.set_render_bundle(true);
+        frame(&mut window, &mut scene, &mut camera);
+        cubes[0].set_position(Vec3::new(0.0, 1.5, 0.0));
+        cubes[1].set_color(Color::new(1.0, 1.0, 0.0, 1.0));
+        let ((_, on), (_, off)) = on_off(&mut window, &mut scene, &mut group, &mut camera);
+        assert_eq!(on, off);
+        // The node's box culls its whole subtree; its children's draws go.
+        group.set_render_bundle(true);
+        group.set_culling_bounds(Some(unit_box_at(Vec3::new(100.0, 0.0, 0.0))));
+        let (culled_draws, _) = frame(&mut window, &mut scene, &mut camera);
+        assert_eq!(culled_draws + 6, off_draws);
+    }
+
+    #[test]
     fn invalid_boxes_are_never_culled() {
         let f = perspective();
         // Inverted box far outside: not trusted.
