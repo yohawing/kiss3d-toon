@@ -1691,8 +1691,9 @@ fn shade(in: VertexOutput) -> vec4<f32> {
 // Depth/view-position + lightweight G-buffer prepass. Writes the data the
 // screen-space effects need: view-space position (for SSAO + SSR ray marching),
 // world-space geometric normal + linear roughness, and F0 + metallic (for the SSR
-// BRDF weighting). Uses object uniforms only (no texture maps / tangent frame), so
-// it stays cheap and binding-light. Depth is written by the pipeline. SSAO reads
+// BRDF weighting). Uses object uniforms only (no tangent frame; an alpha mask
+// alone reads its base color texture, to cut out what `fs_main` discards), so it
+// stays cheap and binding-light. Depth is written by the pipeline. SSAO reads
 // only @location(0); the rest is unused unless SSR is enabled.
 struct PrepassOutput {
     @location(0) viewpos: vec4<f32>,
@@ -1704,6 +1705,22 @@ struct PrepassOutput {
 
 @fragment
 fn fs_prepass(in: VertexOutput) -> PrepassOutput {
+    // Mask: the texels `fs_main` discards leave no depth or G-buffer either.
+    if u32(object.alpha_mode + 0.5) == 1u {
+        var uv = in.tex_coord;
+        @if(uv1) {
+            if (u32(object.volume.w + 0.5) & UV_MAP_BASE_COLOR) != 0u {
+                uv = in.tex_coord1;
+            }
+        }
+        // The base color map's texture transform (identity unless authored).
+        let p = vec3<f32>(uv, 1.0);
+        uv = vec2<f32>(dot(object.uv_transforms[0].xyz, p), dot(object.uv_transforms[1].xyz, p));
+        let a = textureSample(t_diffuse, s_diffuse, uv).a * in.vert_color.a * object.color.a;
+        if a < object.alpha_cutoff {
+            discard;
+        }
+    }
     var out: PrepassOutput;
     out.viewpos = vec4<f32>(in.view_pos, 1.0);
 

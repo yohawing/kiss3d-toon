@@ -177,6 +177,14 @@ impl AlphaMode {
         matches!(self, AlphaMode::Blend | AlphaMode::Premultiplied) && color_alpha < 1.0
     }
 
+    /// Whether a shadow caster with this mode and `color_alpha` tints the colored
+    /// transmittance atlas instead of writing shadow depth: only blended surfaces
+    /// with alpha below `threshold` do. Opaque surfaces ignore alpha and masked
+    /// ones cut their shadow out in the depth pass.
+    pub(crate) fn casts_transmittance(self, color_alpha: f32, threshold: f32) -> bool {
+        matches!(self, AlphaMode::Blend | AlphaMode::Premultiplied) && color_alpha < threshold
+    }
+
     /// `(mode_code, cutoff)` packed for the shader. Codes: 0 opaque, 1 mask,
     /// 2 blend, 3 premultiplied.
     pub(crate) fn shader_params(self) -> (u32, f32) {

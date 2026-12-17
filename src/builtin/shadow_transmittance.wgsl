@@ -30,6 +30,8 @@ struct ModelUniforms {
     color: vec4<f32>,
     // Base-color texture transform: the two rows of a 2x3 matrix (xyz).
     base_uv_transform: array<vec4<f32>, 2>,
+    // (alpha-mask cutoff, unused, unused, unused), read by `fs_mask` only.
+    alpha: vec4<f32>,
 }
 
 @group(1) @binding(0)
@@ -170,4 +172,15 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let a = model.color.a;
     let t = vec3<f32>(1.0) - a * (vec3<f32>(1.0) - albedo);
     return vec4<f32>(t, 1.0);
+}
+
+// Alpha-tested depth for alpha-masked casters in the depth pre-pass: the same
+// geometry, with the texels the color pass discards (base color alpha × texture
+// alpha below the cutoff) cut out of the shadow. Writes depth only.
+@fragment
+fn fs_mask(in: VertexOutput) {
+    let a = model.color.a * textureSample(t_albedo, s_albedo, base_uv(in.uv)).a;
+    if a < model.alpha.x {
+        discard;
+    }
 }

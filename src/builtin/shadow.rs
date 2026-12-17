@@ -30,7 +30,7 @@
 use crate::camera::Camera3d;
 use crate::context::Context;
 use crate::light::{CollectedLight, LightCollection, LightType, MAX_LIGHTS};
-use crate::scene::SceneNode3d;
+use crate::scene::{AlphaMode, SceneNode3d};
 use bytemuck::{Pod, Zeroable};
 use glamx::glam::camera::rh::{proj::directx, view::look_at_mat4};
 use glamx::{Mat4, Vec3};
@@ -198,8 +198,11 @@ struct ShadowModelUniforms {
     /// shadow by translucent occluders); the depth pass ignores it.
     color: [f32; 4],
     /// Base-color texture transform rows (`uv' = (dot(r0.xyz, uv1), dot(r1.xyz,
-    /// uv1))`), read by the transmittance pass only.
+    /// uv1))`), read by the transmittance and alpha-masked depth passes.
     base_uv_transform: [[f32; 4]; 2],
+    /// `(cutoff, 0, 0, 0)`: the alpha cutoff of an [`AlphaMode::Mask`] caster,
+    /// read by the alpha-masked depth pass only.
+    alpha: [f32; 4],
 }
 
 /// Aligned stride of the dynamic per-view/per-object buffers (256 satisfies the
@@ -273,6 +276,10 @@ pub struct ShadowMapper {
     transmittance_sampler: wgpu::Sampler,
     /// Pipeline that rasterizes translucent casters into the transmittance atlas.
     transmittance_pipeline: wgpu::RenderPipeline,
+    /// Alpha-tested depth pipelines (plain, deformed) through which
+    /// [`AlphaMode::Mask`] casters write depth, so cut-out texels cast no
+    /// shadow. Built the first frame an alpha-masked object casts.
+    mask_pipelines: Option<(wgpu::RenderPipeline, Option<wgpu::RenderPipeline>)>,
     /// Layout for the per-object albedo-texture bind group sampled by the
     /// transmittance pass (so colored shadows follow the occluder's texture).
     transmittance_tex_bgl: wgpu::BindGroupLayout,
@@ -545,6 +552,7 @@ impl ShadowMapper {
             transmittance_atlas: None,
             transmittance_sampler,
             transmittance_pipeline,
+            mask_pipelines: None,
             transmittance_tex_bgl,
             uniform_buffer,
             bind_group_layout,
@@ -1383,6 +1391,114 @@ impl ShadowMapper {
         })
     }
 
+    /// Builds the alpha-tested depth pipeline for [`AlphaMode::Mask`] casters:
+    /// the transmittance pass's geometry and albedo lookup (`deform` selects the
+    /// deformed variant, with the shared deform group at group 2 and the albedo
+    /// texture at group 3), with `fs_mask` discarding the texels below the
+    /// cutoff and depth written like [`create_depth_pipeline`].
+    fn create_mask_pipeline(
+        ctxt: &Context,
+        view_bind_group_layout: &wgpu::BindGroupLayout,
+        model_bind_group_layout: &wgpu::BindGroupLayout,
+        deform_bind_group_layout: Option<&wgpu::BindGroupLayout>,
+        tex_bind_group_layout: &wgpu::BindGroupLayout,
+    ) -> wgpu::RenderPipeline {
+        let skinned = deform_bind_group_layout.is_some();
+        let shader = ctxt.create_shader_module(
+            Some("shadow_mask_shader"),
+            &crate::builtin::compile_wesl(
+                &[(
+                    "package::shadow_transmittance",
+                    crate::builtin::SHADOW_TRANSMITTANCE_WESL,
+                )],
+                "package::shadow_transmittance",
+                &[("skinned", skinned)],
+            ),
+        );
+        let mut bind_group_layouts =
+            vec![Some(view_bind_group_layout), Some(model_bind_group_layout)];
+        if let Some(deform) = deform_bind_group_layout {
+            bind_group_layouts.push(Some(deform));
+        }
+        bind_group_layouts.push(Some(tex_bind_group_layout));
+        let layout = ctxt.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("shadow_mask_pipeline_layout"),
+            bind_group_layouts: &bind_group_layouts,
+            immediate_size: 0,
+        });
+
+        const POSITION: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![0 => Float32x3];
+        const TRANSLATION: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![1 => Float32x3];
+        const DEFORMATION: [wgpu::VertexAttribute; 3] =
+            wgpu::vertex_attr_array![2 => Float32x3, 3 => Float32x3, 4 => Float32x3];
+        // The deform vertex layout places uv at @location(5); the plain one at 7.
+        const UV_PLAIN: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![7 => Float32x2];
+        const UV_SKINNED: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![5 => Float32x2];
+        const COLOR: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![8 => Float32x3];
+        let layout_of = |stride: usize, step_mode, attributes| {
+            Some(wgpu::VertexBufferLayout {
+                array_stride: stride as wgpu::BufferAddress,
+                step_mode,
+                attributes,
+            })
+        };
+        let vertex_buffer_layouts = [
+            layout_of(12, wgpu::VertexStepMode::Vertex, &POSITION[..]),
+            layout_of(12, wgpu::VertexStepMode::Instance, &TRANSLATION[..]),
+            layout_of(36, wgpu::VertexStepMode::Instance, &DEFORMATION[..]),
+            layout_of(
+                8,
+                wgpu::VertexStepMode::Vertex,
+                if skinned {
+                    &UV_SKINNED[..]
+                } else {
+                    &UV_PLAIN[..]
+                },
+            ),
+            layout_of(12, wgpu::VertexStepMode::Vertex, &COLOR[..]),
+        ];
+
+        ctxt.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("shadow_mask_pipeline"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                buffers: &vertex_buffer_layouts,
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_mask"),
+                targets: &[],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                unclipped_depth: false,
+                conservative: false,
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Less),
+                stencil: wgpu::StencilState::default(),
+                bias: shadow_depth_bias(),
+            }),
+            multisample: wgpu::MultisampleState {
+                count: 1,
+                mask: !0,
+                alpha_to_coverage_enabled: false,
+            },
+            multiview_mask: None,
+            cache: None,
+        })
+    }
+
     /// The bind group layout consumed by the lighting pipeline as group 4.
     pub fn bind_group_layout(&self) -> &wgpu::BindGroupLayout {
         &self.bind_group_layout
@@ -1718,10 +1834,18 @@ impl ShadowMapper {
         // buffer writes can't be interleaved with an active pass.
         let mut models: Vec<ShadowModelUniforms> = Vec::new();
         let mut has_transparent = false;
+        let mut has_mask = false;
         scene
             .data()
-            .collect_shadow_models(&mut |transform, scale, color, base_uv| {
-                has_transparent |= color.a < OPAQUE_ALPHA_THRESHOLD;
+            .collect_shadow_models(&mut |transform, scale, color, base_uv, alpha_mode| {
+                has_transparent |= alpha_mode.casts_transmittance(color.a, OPAQUE_ALPHA_THRESHOLD);
+                let cutoff = match alpha_mode {
+                    AlphaMode::Mask(cutoff) => {
+                        has_mask = true;
+                        cutoff
+                    }
+                    _ => 0.0,
+                };
                 let scale_mat = glamx::Mat3::from_diagonal(scale).to_cols_array_2d();
                 models.push(ShadowModelUniforms {
                     transform: transform.to_mat4().to_cols_array_2d(),
@@ -1732,6 +1856,7 @@ impl ShadowMapper {
                     ],
                     color: [color.r, color.g, color.b, color.a],
                     base_uv_transform: base_uv.0.map(|[a, b, c]| [a, b, c, 0.0]),
+                    alpha: [cutoff, 0.0, 0.0, 0.0],
                 });
             });
 
@@ -1772,6 +1897,29 @@ impl ShadowMapper {
         if has_transparent {
             self.ensure_transmittance_atlas();
         }
+        if has_mask && self.mask_pipelines.is_none() {
+            let deform = ctxt.supports_deform().then(|| {
+                Self::create_mask_pipeline(
+                    &ctxt,
+                    &self.view_bind_group_layout,
+                    &self.model_bind_group_layout,
+                    Some(&crate::builtin::deform::deform_bind_group_layout()),
+                    &self.transmittance_tex_bgl,
+                )
+            });
+            let plain = Self::create_mask_pipeline(
+                &ctxt,
+                &self.view_bind_group_layout,
+                &self.model_bind_group_layout,
+                None,
+                &self.transmittance_tex_bgl,
+            );
+            self.mask_pipelines = Some((plain, deform));
+        }
+        let mask = self
+            .mask_pipelines
+            .as_ref()
+            .map(|(plain, deform)| (plain, deform.as_ref(), &self.transmittance_tex_bgl));
 
         // Render scene depth into each scheduled atlas layer.
         for view in &views {
@@ -1816,6 +1964,7 @@ impl ShadowMapper {
                     &mut object_index,
                     false,
                     OPAQUE_ALPHA_THRESHOLD,
+                    mask,
                 );
             }
 
@@ -1871,6 +2020,7 @@ impl ShadowMapper {
                     &mut object_index,
                     true,
                     OPAQUE_ALPHA_THRESHOLD,
+                    None,
                 );
             }
         }

@@ -684,7 +684,7 @@ type SurfacePipelineBuilder = Rc<
 >;
 
 /// Builds the depth + view-position prepass pipeline:
-/// `(pipeline_layout, shader_module, _skinned, sample_count)`.
+/// `(pipeline_layout, shader_module, use_uv1, sample_count)`.
 type PrepassPipelineBuilder =
     Rc<dyn Fn(&wgpu::PipelineLayout, &wgpu::ShaderModule, bool, u32) -> wgpu::RenderPipeline>;
 
@@ -775,12 +775,13 @@ impl ShaderFeatures {
         self
     }
 
-    /// The feature subset that affects the prepass: only the vertex stage (`deform`)
-    /// matters — `fs_prepass` ignores every shading feature — so collapsing to this
-    /// keeps the prepass to a single module per deform-ness.
+    /// The feature subset that affects the prepass: the vertex stage (`deform`)
+    /// and the UV set an alpha mask samples its base color from (`uv1`) —
+    /// `fs_prepass` ignores every other shading feature — so collapsing to this
+    /// keeps the prepass to one module per deform-ness and UV layout.
     #[inline]
     fn prepass_key(self) -> Self {
-        ShaderFeatures(self.0 & Self::DEFORM)
+        ShaderFeatures(self.0 & (Self::DEFORM | Self::UV1))
     }
 }
 
@@ -1505,15 +1506,22 @@ impl ObjectMaterial {
         let build_prepass = std::rc::Rc::new(
             |layout: &wgpu::PipelineLayout,
              shader: &wgpu::ShaderModule,
-             skinned: bool,
+             use_uv1: bool,
              sample_count: u32| {
                 let ctxt = Context::get();
                 // The deformed pipelines share the plain vertex layout: skin
                 // joints/weights and morph deltas come from group-4 storage buffers,
-                // not vertex attributes. `skinned` only selects the shader + layout.
-                let _ = skinned;
-                let plain_layouts = surface_vertex_buffer_layouts();
-                let buffers: &[Option<wgpu::VertexBufferLayout>] = &plain_layouts;
+                // not vertex attributes. Only `use_uv1` appends the UV1 slot, which
+                // an alpha mask sampling its base color from UV1 reads.
+                let uv1_layouts;
+                let plain_layouts;
+                let buffers: &[Option<wgpu::VertexBufferLayout>] = if use_uv1 {
+                    uv1_layouts = surface_vertex_buffer_layouts_uv1();
+                    &uv1_layouts
+                } else {
+                    plain_layouts = surface_vertex_buffer_layouts();
+                    &plain_layouts
+                };
                 ctxt.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                     label: Some("object_material_prepass_pipeline"),
                     layout: Some(layout),
@@ -2331,7 +2339,7 @@ impl ObjectMaterial {
                 "object_material_oit_pipeline_no_cull",
                 sample_count,
             ),
-            PipelineKind::Prepass => (self.build_prepass)(layout, &module, false, sample_count),
+            PipelineKind::Prepass => (self.build_prepass)(layout, &module, use_uv1, sample_count),
         };
         let pipeline = Rc::new(pipeline);
         self.surface_pipelines
@@ -3866,7 +3874,7 @@ mod tests {
 
         assert_eq!(
             uv1_features.prepass_key(),
-            ShaderFeatures(ShaderFeatures::DEFORM)
+            ShaderFeatures(ShaderFeatures::DEFORM | ShaderFeatures::UV1)
         );
     }
 

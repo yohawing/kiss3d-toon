@@ -308,8 +308,8 @@ impl SceneNodeData3d {
         }
     }
 
-    /// Collects the world transform, scale, color and base-color texture
-    /// transform of every shadow-casting object.
+    /// Collects the world transform, scale, color, base-color texture
+    /// transform and alpha mode of every shadow-casting object.
     ///
     /// Used by the rasterizer's shadow pre-pass: the callback is invoked once per
     /// renderable surface object, in the same traversal order [`render_depth_only`]
@@ -319,7 +319,7 @@ impl SceneNodeData3d {
     #[doc(hidden)]
     pub fn collect_shadow_models(
         &self,
-        f: &mut dyn FnMut(Pose3, Vec3, Color, crate::scene::UvTransform),
+        f: &mut dyn FnMut(Pose3, Vec3, Color, crate::scene::UvTransform, AlphaMode),
     ) {
         if self.visible {
             if let Some(ref o) = self.object {
@@ -331,6 +331,7 @@ impl SceneNodeData3d {
                         data.color(),
                         data.texture_uv_transforms()
                             .map(crate::scene::TextureUvSets::BASE_COLOR),
+                        data.alpha_mode(),
                     );
                 }
             }
@@ -473,8 +474,13 @@ impl SceneNodeData3d {
     /// Draws shadow-casting objects' geometry into the active shadow pass,
     /// filtered by opacity: `only_transparent == false` draws the opaque casters
     /// (depth pre-pass), `true` draws the transparent ones (colored transmittance
-    /// pass). An object counts as transparent when its color alpha is below
-    /// `alpha_threshold`.
+    /// pass). An object counts as transparent when it blends
+    /// ([`AlphaMode::Blend`] / [`AlphaMode::Premultiplied`]) and its color alpha is
+    /// below `alpha_threshold`; opaque and alpha-masked objects always write depth.
+    ///
+    /// `mask` (`(pipeline, deformed pipeline, albedo texture layout)`) is the
+    /// alpha-tested depth pipeline of the depth pre-pass: [`AlphaMode::Mask`]
+    /// casters draw through it so their cut-out texels cast no shadow.
     ///
     /// `object_index` is incremented for **every** caster regardless of the
     /// filter, so each object keeps the same per-object model-uniform slot as
@@ -491,6 +497,11 @@ impl SceneNodeData3d {
         object_index: &mut u32,
         only_transparent: bool,
         alpha_threshold: f32,
+        mask: Option<(
+            &wgpu::RenderPipeline,
+            Option<&wgpu::RenderPipeline>,
+            &wgpu::BindGroupLayout,
+        )>,
     ) {
         if !self.visible {
             return;
@@ -498,17 +509,29 @@ impl SceneNodeData3d {
 
         if let Some(ref mut o) = self.object {
             if o.casts_shadows() {
-                let transparent = o.data().color().a < alpha_threshold;
+                let alpha_mode = o.data().alpha_mode();
+                let transparent =
+                    alpha_mode.casts_transmittance(o.data().color().a, alpha_threshold);
                 if transparent == only_transparent {
                     let offset = *object_index * model_stride;
-                    o.render_depth_only(
-                        render_pass,
-                        base_pipeline,
-                        deform_pipeline,
-                        transmittance_tex,
-                        model_bind_group,
-                        offset,
-                    );
+                    match (alpha_mode, mask) {
+                        (AlphaMode::Mask(_), Some((pipeline, deform, tex))) => o.render_depth_only(
+                            render_pass,
+                            pipeline,
+                            deform,
+                            Some(tex),
+                            model_bind_group,
+                            offset,
+                        ),
+                        _ => o.render_depth_only(
+                            render_pass,
+                            base_pipeline,
+                            deform_pipeline,
+                            transmittance_tex,
+                            model_bind_group,
+                            offset,
+                        ),
+                    }
                 }
                 // Increment for every caster so slots stay aligned across both passes.
                 *object_index += 1;
@@ -527,6 +550,7 @@ impl SceneNodeData3d {
                 object_index,
                 only_transparent,
                 alpha_threshold,
+                mask,
             );
         }
     }
