@@ -972,7 +972,11 @@ fn cotangent_frame(
     let dp1perp = cross(n, dp_dx);
     let t = dp2perp * duv_dx.x + dp1perp * duv_dy.x;
     let b = dp2perp * duv_dx.y + dp1perp * duv_dy.y;
-    let invmax = inverseSqrt(max(dot(t, t), dot(b, b)));
+    // UVs that do not change across the pixel (collapsed or degenerate UV
+    // triangles) give no texture direction: drop T and B instead of scaling
+    // zero by infinity, which turns the normal into NaN (three.js does the same).
+    let det = max(dot(t, t), dot(b, b));
+    let invmax = select(0.0, inverseSqrt(det), det > 0.0);
     return mat3x3<f32>(t * invmax, b * invmax, n);
 }
 
