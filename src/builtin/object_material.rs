@@ -355,6 +355,18 @@ pub struct ObjectMaterialGpuData {
 /// storage buffers (created on first use, grown to the next power of two).
 const INITIAL_GPU_DATA_CAPACITY: usize = 1024;
 
+/// The normal matrix of the object scale `diag(scale)`, up to a positive factor.
+///
+/// The exact normal matrix is `diag(scale)^-T = diag(1/sx, 1/sy, 1/sz)`. Its
+/// cofactor form `diag(sy*sz, sx*sz, sx*sy)` points the same way (scaled by
+/// `|det|`) and stays finite when a component is zero; the shader normalizes the
+/// result. The determinant's sign keeps normals outward under a mirroring scale.
+fn scale_normal_matrix(scale: Vec3) -> Mat3 {
+    let det = scale.x * scale.y * scale.z;
+    let sign = if det < 0.0 { -1.0 } else { 1.0 };
+    Mat3::from_diagonal(Vec3::new(scale.y * scale.z, scale.x * scale.z, scale.x * scale.y) * sign)
+}
+
 /// Builds the wireframe edge list (vertex index pairs) from triangle faces.
 ///
 /// Each edge is emitted once so an edge shared by two triangles is not blended
@@ -2913,7 +2925,7 @@ impl Material3d for ObjectMaterial {
 
         // Create object uniforms
         let formatted_transform = transform.to_mat4();
-        let ntransform = Mat3::from_quat(transform.rotation);
+        let ntransform = Mat3::from_quat(transform.rotation) * scale_normal_matrix(scale);
         let formatted_scale = Mat3::from_diagonal(scale);
 
         // Pad mat3x3 to mat3x4 for proper alignment
@@ -3899,6 +3911,30 @@ pub static OBJECT_FRAGMENT_SRC: &str = include_str!("default.wgsl");
 mod tests {
     use super::*;
     use crate::light::{CollectedLight, Light};
+
+    #[test]
+    fn scale_normal_matrix_is_inverse_transpose_direction() {
+        let n = Vec3::new(0.3, -0.5, 0.8).normalize();
+        for scale in [
+            Vec3::new(1.0, 1.0, 4.0),
+            Vec3::new(3.0, 1.0, 1.0),
+            Vec3::new(-2.0, 0.5, 1.5),
+            Vec3::splat(2.5),
+        ] {
+            let expected = (n / scale).normalize();
+            let got = (scale_normal_matrix(scale) * n).normalize();
+            assert!(
+                (got - expected).length() < 1.0e-5,
+                "{scale:?}: {got:?} vs {expected:?}"
+            );
+        }
+        // A uniform scale leaves the direction unchanged.
+        assert!(((scale_normal_matrix(Vec3::splat(0.25)) * n).normalize() - n).length() < 1.0e-6);
+        // A zero component keeps the matrix finite (no division).
+        let m = scale_normal_matrix(Vec3::new(0.0, 2.0, 3.0));
+        assert!(m.to_cols_array().iter().all(|v| v.is_finite()));
+        assert!(((m * Vec3::X).normalize() - Vec3::X).length() < 1.0e-6);
+    }
 
     fn collected(light_type: LightType, inverse_square: bool) -> CollectedLight {
         CollectedLight {

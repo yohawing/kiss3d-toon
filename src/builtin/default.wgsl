@@ -1408,7 +1408,12 @@ fn shade(in: VertexOutput) -> vec4<f32> {
     var ab = alpha;
     @if(anisotropy) {
         let aniso_tbn_w = cotangent_frame(normalize(in.world_normal), dpos_dx, dpos_dy, duv_dx, duv_dy);
-        aniso_t = normalize(view_mat3 * aniso_tbn_w[0]);
+        // Collapsed UVs give no tangent (T = 0, which normalizes to NaN): fall back
+        // to an axis perpendicular to the normal, from a fixed axis not parallel to it.
+        let aniso_t_uv = view_mat3 * aniso_tbn_w[0];
+        let aniso_axis = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(N_view.x) > 0.9);
+        let aniso_t_fallback = cross(aniso_axis, N_view);
+        aniso_t = normalize(select(aniso_t_fallback, aniso_t_uv, dot(aniso_t_uv, aniso_t_uv) > 1e-12));
         let ar = object.anisotropy_rotation;
         aniso_t = normalize(aniso_t * cos(ar) + cross(N_view, aniso_t) * sin(ar));
         aniso_b = cross(N_view, aniso_t);

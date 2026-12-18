@@ -36,7 +36,7 @@ struct VertexInput {
 
 struct VertexOutput {
     @builtin(position) clip_position: vec4<f32>,
-    // World-space normal (object transform applied, ignoring non-uniform scale).
+    // World-space normal (object transform and scale applied, unnormalized).
     @location(0) ws_normal: vec3<f32>,
     // Eye-space (camera-space) position; -z is the positive linear depth.
     @location(1) eye_pos: vec3<f32>,
@@ -53,14 +53,18 @@ fn vs_main(vertex: VertexInput) -> VertexOutput {
     out.clip_position = frame.proj * eye_pos;
     out.eye_pos = eye_pos.xyz;
     // Transform the normal by the object's rotation (the transform's upper-left
-    // 3x3). Uniform meshes use this directly; this matches NormalsMaterial which
-    // outputs object-local normals, but here we want world space for AOVs.
+    // 3x3) times the scale's normal matrix: the cofactor of diag(scale), signed
+    // by its determinant, which is diag(scale)^-T up to a positive factor and
+    // stays finite at zero scale (as `ntransform` in default.wgsl).
     let rot = mat3x3<f32>(
         object.transform[0].xyz,
         object.transform[1].xyz,
         object.transform[2].xyz,
     );
-    out.ws_normal = rot * vertex.normal;
+    let s = vec3<f32>(object.scale[0][0], object.scale[1][1], object.scale[2][2]);
+    let det_sign = select(1.0, -1.0, s.x * s.y * s.z < 0.0);
+    let cof = vec3<f32>(s.y * s.z, s.x * s.z, s.x * s.y) * det_sign;
+    out.ws_normal = rot * (cof * vertex.normal);
 
     return out;
 }
