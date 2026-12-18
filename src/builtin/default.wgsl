@@ -1209,7 +1209,13 @@ fn shade_light(
     return LightShade(diffuse_contrib * radiance, specular_contrib * radiance);
 }
 
-fn shade(in: VertexOutput) -> vec4<f32> {
+fn shade(in: VertexOutput, front_facing: bool) -> vec4<f32> {
+    // The geometric normal of the side being drawn: the back of a double-sided
+    // (unculled) surface turns its normal toward the viewer and is lit as the
+    // front would be (glTF `doubleSided`; three.js `faceDirection`). The
+    // tangent frames built from it flip with it.
+    let face_normal = normalize(select(-in.world_normal, in.world_normal, front_facing));
+
     // Screen-space derivatives of the world position, taken here in uniform
     // control flow (before any branching) so they are valid. The shadow code
     // projects these per light to derive the receiver-plane depth bias.
@@ -1228,7 +1234,7 @@ fn shade(in: VertexOutput) -> vec4<f32> {
     @if(uv1) var uv1 = in.tex_coord1;
     @if(uv1) let uv_mask = u32(object.volume.w + 0.5);
     @if(parallax) {
-        let n_geo = normalize(in.world_normal);
+        let n_geo = face_normal;
         // World-space view direction (inverse of the view rotation applied to the
         // view-space view vector).
         let view_rot = mat3x3<f32>(frame.view[0].xyz, frame.view[1].xyz, frame.view[2].xyz);
@@ -1319,7 +1325,7 @@ fn shade(in: VertexOutput) -> vec4<f32> {
     roughness = clamp(roughness, 0.04, 1.0);
 
     // Get normal - either from normal map or geometry
-    var N = normalize(in.world_normal);
+    var N = face_normal;
 
     @if(normal_map) {
         let normal_sample = textureSample(t_normal, s_normal, uv_normal).rgb;
@@ -1407,7 +1413,7 @@ fn shade(in: VertexOutput) -> vec4<f32> {
     var at = alpha;
     var ab = alpha;
     @if(anisotropy) {
-        let aniso_tbn_w = cotangent_frame(normalize(in.world_normal), dpos_dx, dpos_dy, duv_dx, duv_dy);
+        let aniso_tbn_w = cotangent_frame(face_normal, dpos_dx, dpos_dy, duv_dx, duv_dy);
         // Collapsed UVs give no tangent (T = 0, which normalizes to NaN): fall back
         // to an axis perpendicular to the normal, from a fixed axis not parallel to it.
         let aniso_t_uv = view_mat3 * aniso_tbn_w[0];
@@ -1709,7 +1715,7 @@ struct PrepassOutput {
 }
 
 @fragment
-fn fs_prepass(in: VertexOutput) -> PrepassOutput {
+fn fs_prepass(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> PrepassOutput {
     // Mask: the texels `fs_main` discards leave no depth or G-buffer either.
     if u32(object.alpha_mode + 0.5) == 1u {
         var uv = in.tex_coord;
@@ -1729,7 +1735,7 @@ fn fs_prepass(in: VertexOutput) -> PrepassOutput {
     var out: PrepassOutput;
     out.viewpos = vec4<f32>(in.view_pos, 1.0);
 
-    let n = normalize(in.world_normal);
+    let n = normalize(select(-in.world_normal, in.world_normal, front_facing));
     let rough = clamp(object.roughness, 0.04, 1.0);
     let metal = object.metallic;
     let albedo = object.color.rgb;
@@ -1745,13 +1751,13 @@ fn fs_prepass(in: VertexOutput) -> PrepassOutput {
 // Opaque pass: write the shaded color straight into the HDR film. Handles the
 // opaque-phase alpha modes: Opaque (alpha forced to 1) and Mask (cutout discard).
 @fragment
-fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
     // Reflector capture: clip geometry behind the mirror plane.
     if dot(frame.clip_plane.xyz, frame.clip_plane.xyz) > 0.0
         && dot(frame.clip_plane.xyz, in.world_pos) + frame.clip_plane.w < 0.0 {
         discard;
     }
-    let c = shade(in);
+    let c = shade(in, front_facing);
     let mode = u32(object.alpha_mode + 0.5);
     // Mask: discard fragments below the cutoff.
     if mode == 1u && c.a < object.alpha_cutoff {
@@ -1774,14 +1780,14 @@ struct OitOutput {
 // Transparent pass: emit the weighted-blended OIT contributions instead of
 // blending directly, so transparency is order-independent (no sorting).
 @fragment
-fn fs_oit(in: VertexOutput) -> OitOutput {
+fn fs_oit(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> OitOutput {
     // Reflector capture: clip geometry behind the mirror plane (the plane is
     // zeroed — a no-op — outside captures), same as `fs_main`.
     if dot(frame.clip_plane.xyz, frame.clip_plane.xyz) > 0.0
         && dot(frame.clip_plane.xyz, in.world_pos) + frame.clip_plane.w < 0.0 {
         discard;
     }
-    let c = shade(in);
+    let c = shade(in, front_facing);
     let a = c.a;
     // Depth-based weight: nearer fragments dominate (McGuire eq. 9). `view_pos.z`
     // is negative in front of the camera, so use its magnitude.

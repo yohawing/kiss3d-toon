@@ -78,8 +78,9 @@ fn fs_depth(in: VertexOutput) -> @location(0) f32 {
 // Surface normals, encoded from [-1, 1] into [0, 1]. World-space by default,
 // camera-space when frame.flags.x is set.
 @fragment
-fn fs_normals(in: VertexOutput) -> @location(0) vec4<f32> {
-    var n = normalize(in.ws_normal);
+fn fs_normals(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
+    // The back of an unculled surface reports the normal facing the viewer.
+    var n = normalize(select(-in.ws_normal, in.ws_normal, front_facing));
     if (frame.flags.x > 0.5) {
         // Rotate the world normal into camera space.
         let view_rot = mat3x3<f32>(
